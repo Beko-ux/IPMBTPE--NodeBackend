@@ -6,7 +6,7 @@ const { db } = require("../src/firebase");
 
 /**
  * Dictionnaire filières / spécialités / options
- * (même logique que dans ClassesPage.jsx)
+ * (même logique que dans ClassesPage.jsx et notes.js)
  */
 const DICT = {
   "Filières de gestion": {
@@ -64,7 +64,7 @@ const DICT = {
       "Génie Informatique": [
         ["Génie Logiciel", "GLI"],
         ["E-Commerce et Marketing Numérique", "ECM"],
-        ["Maintenance Systèmes Informatiques", "GSI"],
+        ["Gestion des Systèmes Informatiques", "GSI"],
         ["Informatique Industrielle et Automatisme", "IIA"],
       ],
       Télécommunication: [
@@ -182,6 +182,59 @@ function getFullName(s) {
 }
 
 /**
+ * Nom d'affichage pour la spécialité/option d'un étudiant
+ * - Filières industrielles → nom de l'OPTION (BAT, GLI, …)
+ * - Gestion / Juridique → nom de la SPÉCIALITÉ (CGE, DFD, …)
+ */
+function getDisplayNameForStudent(student) {
+  const filiere = student.filiere;
+  const specCode = student.specialiteCode || "";
+  const optCode = student.optionCode || "";
+
+  const conf = DICT[filiere];
+  if (!conf) {
+    return student.specialite || student.option || "";
+  }
+
+  if (conf.type === "industriel") {
+    // Priorité à l'option
+    if (optCode) {
+      const bySpec = conf.optionsBySpecialite || {};
+      for (const specName of Object.keys(bySpec)) {
+        const found = (bySpec[specName] || []).find(
+          ([, code]) => code === optCode
+        );
+        if (found) return found[0]; // nom de l'option
+      }
+    }
+    // Sinon, essayer par specialité
+    if (specCode) {
+      const foundSpec = (conf.specialites || []).find(
+        ([, code]) => code === specCode
+      );
+      if (foundSpec) return foundSpec[0];
+    }
+  } else {
+    // Gestion / Juridique : chercher la spécialité
+    if (specCode) {
+      const found = (conf.specialites || []).find(
+        ([, code]) => code === specCode
+      );
+      if (found) return found[0];
+    }
+  }
+
+  // Fallback
+  return (
+    student.specialite ||
+    student.option ||
+    specCode ||
+    optCode ||
+    ""
+  );
+}
+
+/**
  * GET /classes?year=2024-2025
  * Regroupe les étudiants en classes.
  */
@@ -215,6 +268,7 @@ router.get("/", async (req, res) => {
         const titleMain = getClassMainLabel(s);
         const level = getLevelLabel(s.cycle, s.studyYear);
         const abbrev = getClassAbbrev(s);
+        const displayName = getDisplayNameForStudent(s);
 
         map.set(key, {
           id: key,
@@ -223,8 +277,16 @@ router.get("/", async (req, res) => {
           filiere: s.filiere || null,
           cycle: s.cycle || null,
           level,
-          studyYear: Number(s.studyYear) || null, // <-- AJOUT
+          studyYear: Number(s.studyYear) || null,
           academicYear: s.academicYear || null,
+
+          // NOUVEAUX CHAMPS pour la fiche vierge
+          specialite: s.specialite || null,
+          specialiteCode: s.specialiteCode || null,
+          option: s.option || null,
+          optionCode: s.optionCode || null,
+          displayName: displayName || null,
+
           effectif: 0,
           representatives: [],
           students: [],

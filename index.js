@@ -9,6 +9,7 @@ const documentsRoutes = require("./routes/documents");
 const classesRoutes = require("./routes/classes");
 const dashboardRoutes = require("./routes/dashboard");
 const notesRoutes = require("./routes/notes");
+const subjectsRouter = require("./routes/subjects");
 const PORT = Number(process.env.PORT || 4000);
 
 app.use(express.json({ limit: '2mb' }));
@@ -22,6 +23,7 @@ app.use('/students', require('./routes/students'));
 app.use("/dashboard", dashboardRoutes);
 app.use("/notes", notesRoutes);
 app.use("/classes", classesRoutes);
+app.use("/subjects", subjectsRouter);
 
 app.listen(PORT, () => {
   console.log(`API running on http://localhost:${PORT}`);
