@@ -1,361 +1,330 @@
 // routes/notes.js
 const express = require("express");
 const router = express.Router();
-
 const { db } = require("../src/firebase");
 
 /**
- * Dictionnaire filières / spécialités / options
- * (identique à celui de routes/classes.js)
+ * Collection Firestore pour les fiches
  */
-const DICT = {
-  "Filières de gestion": {
-    type: "gestion",
-    specialites: [
-      ["Comptabilité et Gestion des Entreprises", "CGE"],
-      ["Administration des Collectivités Territoriales", "ACT"],
-      ["Gestion des ONG", "ONG"],
-      ["Gestion de Projets", "GPR"],
-      ["Gestion des Ressources Humaines", "GRH"],
-      ["Assistant Manager", "AMA"],
-      ["Banque et Finance", "BAF"],
-      ["Marketing – Commerce – Vente", "MCV"],
-      ["Commerce International", "CIN"],
-      ["Gestion Logistique et Transport", "GLT"],
-      ["Statistiques", "STA"],
-      ["Douane et Transit", "DTR"],
-      ["Comptabilité – Contrôle – Audit", "CCA"],
-      ["Finance – Comptabilité", "FIC"],
-      ["Banque – Finance et Assurance", "BFA"],
-      ["Marketing et Communication Digitale", "MCD"],
-      ["Marketing – Management Opérationnel", "MMO"],
-      ["Management des Organisations", "MOR"],
-      ["Gestion des Ressources Humaines", "GRH"],
-      ["Management de la Qualité", "MAQ"],
-      ["Management des Projets", "MPR"],
-    ],
-  },
-  "Filières carrières juridiques": {
-    type: "juridique",
-    specialites: [
-      ["Droit Foncier et Domanial", "DFD"],
-      ["Professions Immobilières", "PRI"],
-      ["Douane et Transit", "DTR"],
-      ["Droit des Affaires et de l'Entreprise", "DAE"],
-    ],
-  },
-  "Filières industrielles": {
-    type: "industriel",
-    specialites: [
-      ["Génie Civil", "GC"],
-      ["Génie Informatique", "GI"],
-      ["Télécommunication", "TEL"],
-      ["Génie Mécanique", "GM"],
-      ["Génie Thermique", "GT"],
-      ["Génie Électrique", "GE"],
-    ],
-    optionsBySpecialite: {
-      "Génie Civil": [
-        ["Bâtiment", "BAT"],
-        ["Travaux Publics", "TPU"],
-        ["Géométrie Topographe", "GTP"],
-        ["Installation Sanitaire", "INS"],
-      ],
-      "Génie Informatique": [
-        ["Génie Logiciel", "GLI"],
-        ["E-Commerce et Marketing Numérique", "ECM"],
-        ["Gestion des Systèmes Informatiques", "GSI"],
-        ["Informatique Industrielle et Automatisme", "IIA"],
-      ],
-      "Télécommunication": [
-        ["Télécommunication", "TEL"],
-        ["Réseau et Sécurité", "RES"],
-      ],
-      "Génie Mécanique": [
-        ["Chaudronnerie et Soudure", "CHS"],
-        ["Fabrication Mécanique", "FBM"],
-        ["Mécatronique", "MEC"],
-        ["Maintenance Systèmes Industriels", "MSI"],
-        ["Électromécanique", "ELM"],
-      ],
-      "Génie Thermique": [
-        ["Énergies Renouvelables", "ENR"],
-        ["Froid et Climatisation", "FRC"],
-      ],
-      "Génie Électrique": [
-        ["Maintenance Appareils Biomédicaux", "MAB"],
-        ["Électrotechnique", "ELT"],
-      ],
-    },
-  },
-};
+const SHEETS_COL = "note_sheets";
 
-/* -------- Helpers -------- */
-
-function getClassMainLabel(student) {
-  const filiere = student.filiere;
-  const specCode = student.specialiteCode || "";
-  const optCode = student.optionCode || "";
-
-  const conf = DICT[filiere];
-  if (!conf) return filiere || "";
-
-  if (conf.type === "industriel") {
-    // On cherche d'abord via l'option
-    if (optCode) {
-      const bySpec = conf.optionsBySpecialite || {};
-      for (const specName of Object.keys(bySpec)) {
-        const found = (bySpec[specName] || []).find(
-          ([, code]) => code === optCode
-        );
-        if (found) return found[0]; // nom de l'option
-      }
-    }
-    // À défaut, via specialiteCode
-    if (specCode) {
-      const foundSpec = (conf.specialites || []).find(
-        ([, code]) => code === specCode
-      );
-      if (foundSpec) return foundSpec[0];
-    }
-  } else {
-    // Gestion / juridique : on prend la spécialité
-    if (specCode) {
-      const found = (conf.specialites || []).find(
-        ([, code]) => code === specCode
-      );
-      if (found) return found[0];
-    }
-  }
-
-  return filiere || "";
+/**
+ * Id stable et "safe" pour Firestore
+ */
+function safePart(v) {
+  return String(v || "")
+    .trim()
+    .replace(/[\/\\?#\[\]]/g, "_")
+    .replace(/\s+/g, "_");
 }
 
-function getClassAbbrev(student) {
-  const filiere = student.filiere;
-  if (filiere === "Filières industrielles") {
-    return student.optionCode || student.specialiteCode || "";
-  }
-  return student.specialiteCode || student.optionCode || "";
+function buildSheetId({ academicYear, classId, semester, examType, subjectId }) {
+  return [
+    safePart(academicYear),
+    safePart(classId),
+    safePart(semester),
+    safePart(examType),
+    safePart(subjectId),
+  ].join("__");
 }
 
-function getLevelLabel(cycle, studyYear) {
-  const y = Number(studyYear);
-  if (!cycle || !y) return "";
-  switch (cycle) {
-    case "BTS":
-      return `BTS${y}`;
-    case "LICENCE":
-      return `L${y}`;
-    case "MASTER":
-      return y === 4 ? "M1" : "M2";
-    case "INGÉNIEUR":
-      return `ING${y}`;
-    default:
-      return "";
-  }
+function computeMention(noteFinal) {
+  if (noteFinal === null || noteFinal === undefined) return "—";
+  const n = Number(noteFinal);
+  if (Number.isNaN(n)) return "—";
+  if (n < 10) return "Ajourné";
+  if (n < 12) return "Passable";
+  if (n < 14) return "Assez bien";
+  if (n < 16) return "Bien";
+  return "Très bien";
 }
 
-function getFullName(s) {
-  const ln = (s.lastName || "").toString().toUpperCase();
-  const fn = (s.firstName || "").toString();
-  return `${ln} ${fn}`.trim();
+function computeStatus(noteFinal) {
+  if (noteFinal === null || noteFinal === undefined) return "—";
+  const n = Number(noteFinal);
+  if (Number.isNaN(n)) return "—";
+  return n >= 10 ? "Validé" : "Non validé";
 }
 
-// NOUVELLE FONCTION : Récupérer le nom d'affichage pour la spécialité/option
-function getDisplayNameForStudent(student) {
-  const filiere = student.filiere;
-  const specCode = student.specialiteCode || "";
-  const optCode = student.optionCode || "";
+function bestOf(main, retake) {
+  const a = main === null || main === undefined ? null : Number(main);
+  const b = retake === null || retake === undefined ? null : Number(retake);
 
-  const conf = DICT[filiere];
-  if (!conf) {
-    // Si pas dans le dictionnaire, retourner ce qu'on a
-    return student.specialite || student.option || "";
-  }
+  if (a === null && b === null) return null;
+  if (a === null) return Number.isNaN(b) ? null : b;
+  if (b === null) return Number.isNaN(a) ? null : a;
 
-  if (conf.type === "industriel") {
-    // Pour les filières industrielles, priorité à l'option
-    if (optCode) {
-      const bySpec = conf.optionsBySpecialite || {};
-      for (const specName of Object.keys(bySpec)) {
-        const found = (bySpec[specName] || []).find(
-          ([, code]) => code === optCode
-        );
-        if (found) return found[0]; // Nom de l'option
-      }
-    }
-    // Sinon, chercher par spécialité
-    if (specCode) {
-      const foundSpec = (conf.specialites || []).find(
-        ([, code]) => code === specCode
-      );
-      if (foundSpec) return foundSpec[0];
-    }
-  } else {
-    // Pour gestion/juridique, chercher par spécialité
-    if (specCode) {
-      const found = (conf.specialites || []).find(
-        ([, code]) => code === specCode
-      );
-      if (found) return found[0];
-    }
-  }
+  if (Number.isNaN(a) && Number.isNaN(b)) return null;
+  if (Number.isNaN(a)) return b;
+  if (Number.isNaN(b)) return a;
+  return Math.max(a, b);
+}
 
-  // Fallback : utiliser les champs texte
-  return student.specialite || student.option || specCode || optCode || "";
+function normalizeMeta(q) {
+  const academicYear = (q.academicYear || "").trim();
+  const classId = (q.classId || "").trim();
+  const semester = (q.semester || "").trim(); // S1/S2
+  const examType = (q.examType || "").trim(); // CC/SN
+  const subjectId = (q.subjectId || "").trim();
+  const subjectLabel = (q.subjectLabel || "").trim();
+
+  const scaleMax =
+    q.scaleMax !== undefined && q.scaleMax !== ""
+      ? Number(q.scaleMax)
+      : 20;
+
+  return {
+    academicYear,
+    classId,
+    semester,
+    examType,
+    subjectId,
+    subjectLabel,
+    scaleMax: Number.isNaN(scaleMax) ? 20 : scaleMax,
+  };
+}
+
+function validateMeta(meta) {
+  if (!meta.academicYear) return "academicYear requis.";
+  if (!meta.classId) return "classId requis.";
+  if (!meta.semester || !["S1", "S2"].includes(meta.semester)) return "semester invalide (S1 ou S2).";
+  if (!meta.examType || !["CC", "SN"].includes(meta.examType)) return "examType invalide (CC ou SN).";
+  if (!meta.subjectId) return "subjectId requis.";
+  if (!meta.scaleMax || Number(meta.scaleMax) <= 0) return "scaleMax invalide.";
+  return null;
 }
 
 /**
- * GET /notes/preview
- * Query params:
- *  - academicYear
- *  - filiere
- *  - specialite
- *  - studyYear
- * 
- * Réponse: { groups: [ { key, title, abbrev, academicYear, filiere, specialite, option, studyYear, cycle, level, displayName, students: [...] } ] }
+ * GET /notes/sheet
+ * Query:
+ *  academicYear, classId, semester(S1/S2), examType(CC/SN), subjectId, subjectLabel?
+ * Retour:
+ *  { sheet }
  */
-router.get("/preview", async (req, res) => {
+router.get("/sheet", async (req, res) => {
   try {
-    const {
-      academicYear = "",
-      filiere = "",
-      specialite = "",
-      studyYear = "",
-    } = req.query;
+    const meta = normalizeMeta(req.query);
+    const err = validateMeta(meta);
+    if (err) return res.status(400).json({ error: err });
 
-    // Construire la requête avec filtres
-    let query = db.collection("students");
+    const sheetId = buildSheetId(meta);
+    const ref = db.collection(SHEETS_COL).doc(sheetId);
+    const snap = await ref.get();
 
-    // Ajouter les filtres de manière incrémentale
-    if (academicYear) {
-      query = query.where("academicYear", "==", academicYear);
+    if (!snap.exists) {
+      const now = new Date();
+      const doc = {
+        ...meta,
+        id: sheetId,
+        locked: false,
+        lockedAt: null,
+        createdAt: now,
+        updatedAt: now,
+        entries: {}, // map par studentKey
+      };
+      await ref.set(doc);
+      return res.json({ sheet: doc });
     }
-    if (filiere) {
-      query = query.where("filiere", "==", filiere);
+
+    const data = snap.data() || {};
+    // Mise à jour douce du subjectLabel si fourni
+    if (meta.subjectLabel && (!data.subjectLabel || data.subjectLabel !== meta.subjectLabel)) {
+      await ref.update({ subjectLabel: meta.subjectLabel, updatedAt: new Date() });
+      data.subjectLabel = meta.subjectLabel;
     }
 
-    // Limiter pour éviter trop de données
-    query = query.orderBy("createdAt", "desc").limit(2000);
+    res.json({ sheet: { id: sheetId, ...data } });
+  } catch (e) {
+    console.error("GET /notes/sheet error", e);
+    res.status(500).json({ error: "Erreur serveur." });
+  }
+});
 
-    const snap = await query.get();
-    const students = [];
+/**
+ * POST /notes/sheet/save
+ * Body:
+ *  academicYear, classId, semester, examType, subjectId, subjectLabel, scaleMax,
+ *  mode: "main" | "retake"
+ *  notes: [{ studentId, matricule, fullName, value }]
+ *
+ * Règles:
+ *  - si sheet.locked et mode="main" => refuse
+ *  - final = max(main, retake)
+ */
+router.post("/sheet/save", async (req, res) => {
+  try {
+    const b = req.body || {};
+    const meta = normalizeMeta(b);
+    const err = validateMeta(meta);
+    if (err) return res.status(400).json({ error: err });
 
-    snap.forEach((doc) => {
-      const data = doc.data();
-      students.push({
-        id: doc.id,
-        ...data,
-        fullName: getFullName(data),
+    const mode = (b.mode || "main").trim();
+    if (!["main", "retake"].includes(mode)) {
+      return res.status(400).json({ error: "mode invalide (main|retake)." });
+    }
+
+    const notes = Array.isArray(b.notes) ? b.notes : [];
+    if (notes.length === 0) return res.status(400).json({ error: "Aucune note fournie." });
+
+    const sheetId = buildSheetId(meta);
+    const ref = db.collection(SHEETS_COL).doc(sheetId);
+    const snap = await ref.get();
+
+    let sheet = null;
+    const now = new Date();
+
+    if (!snap.exists) {
+      sheet = {
+        ...meta,
+        id: sheetId,
+        locked: false,
+        lockedAt: null,
+        createdAt: now,
+        updatedAt: now,
+        entries: {},
+      };
+      await ref.set(sheet);
+    } else {
+      sheet = snap.data() || {};
+      sheet.id = sheetId;
+    }
+
+    if (sheet.locked && mode === "main") {
+      return res.status(403).json({
+        error: "Fiche verrouillée : impossible de modifier les notes principales.",
       });
-    });
+    }
 
-    // Filtrer côté serveur pour les filtres restants
-    const filtered = students.filter((s) => {
-      if (academicYear && s.academicYear !== academicYear) return false;
-      if (filiere && s.filiere !== filiere) return false;
-      
-      // Filtre spécialité: soit par nom soit par code
-      if (specialite) {
-        const matchesSpecialiteName = s.specialite === specialite;
-        const matchesSpecialiteCode = s.specialiteCode === specialite;
-        if (!matchesSpecialiteName && !matchesSpecialiteCode) return false;
+    const scaleMax = Number(meta.scaleMax) || 20;
+
+    const entries = sheet.entries || {};
+    for (const n of notes) {
+      const studentId = (n.studentId || "").toString().trim();
+      const matricule = (n.matricule || "").toString().trim();
+      const fullName = (n.fullName || "").toString().trim();
+
+      // clé stable: priorité studentId, sinon matricule
+      const key = studentId || matricule;
+      if (!key) continue;
+
+      let value = n.value;
+      if (value === null || value === undefined || value === "") {
+        value = null;
+      } else {
+        const num = Number(value);
+        if (Number.isNaN(num)) continue;
+        if (num < 0 || num > scaleMax) continue;
+        value = num;
       }
-      
-      if (studyYear && String(s.studyYear) !== String(studyYear)) return false;
-      return true;
-    });
 
-    // Regrouper par classe (même logique que dans classes.js)
-    const map = new Map();
+      const prev = entries[key] || {
+        studentId: studentId || null,
+        matricule: matricule || null,
+        fullName: fullName || null,
+        main: null,
+        retake: null,
+        final: null,
+        mention: "—",
+        status: "—",
+        updatedAt: now,
+      };
 
-    filtered.forEach((s) => {
-      const key = [
-        s.academicYear || "",
-        s.filiere || "",
-        s.specialiteCode || "",
-        s.optionCode || "",
-        s.cycle || "",
-        s.studyYear || "",
-      ].join("|");
+      if (!prev.studentId && studentId) prev.studentId = studentId;
+      if (!prev.matricule && matricule) prev.matricule = matricule;
+      if (!prev.fullName && fullName) prev.fullName = fullName;
 
-      if (!map.has(key)) {
-        const titleMain = getClassMainLabel(s);
-        const level = getLevelLabel(s.cycle, s.studyYear);
-        const abbrev = getClassAbbrev(s);
-        const title = level ? `${titleMain} - ${level}` : titleMain;
-        
-        // Utiliser la nouvelle fonction pour obtenir le nom d'affichage
-        const displayName = getDisplayNameForStudent(s);
-
-        map.set(key, {
-          key,
-          title,
-          abbrev,
-          academicYear: s.academicYear || "",
-          filiere: s.filiere || "",
-          specialite: s.specialite || "",
-          specialiteCode: s.specialiteCode || "",
-          option: s.option || "",
-          optionCode: s.optionCode || "",
-          cycle: s.cycle || "",
-          studyYear: s.studyYear || "",
-          level: level || "",
-          displayName: displayName || "", // NOUVEAU CHAMP
-          students: [],
-        });
+      if (mode === "main") {
+        prev.main = value;
+      } else {
+        prev.retake = value;
       }
 
-      map.get(key).students.push({
-        id: s.id,
-        lastName: s.lastName || "",
-        firstName: s.firstName || "",
-        fullName: s.fullName,
-        matricule: s.matricule || "",
-      });
+      const finalNote = bestOf(prev.main, prev.retake);
+      prev.final = finalNote;
+
+      prev.mention = computeMention(finalNote);
+      prev.status = computeStatus(finalNote);
+
+      prev.updatedAt = now;
+
+      entries[key] = prev;
+    }
+
+    const updateDoc = {
+      subjectLabel: meta.subjectLabel || sheet.subjectLabel || "",
+      scaleMax: scaleMax,
+      entries,
+      updatedAt: now,
+    };
+
+    await ref.set(
+      {
+        ...sheet,
+        ...updateDoc,
+      },
+      { merge: true }
+    );
+
+    const fresh = await ref.get();
+    res.json({ sheet: { id: sheetId, ...(fresh.data() || {}) } });
+  } catch (e) {
+    console.error("POST /notes/sheet/save error", e);
+    res.status(500).json({ error: "Erreur serveur." });
+  }
+});
+
+/**
+ * POST /notes/sheet/lock
+ * Body:
+ *  academicYear, classId, semester, examType, subjectId, subjectLabel, scaleMax
+ *
+ * Verrouille la fiche principale (session principale).
+ */
+router.post("/sheet/lock", async (req, res) => {
+  try {
+    const meta = normalizeMeta(req.body || {});
+    const err = validateMeta(meta);
+    if (err) return res.status(400).json({ error: err });
+
+    const sheetId = buildSheetId(meta);
+    const ref = db.collection(SHEETS_COL).doc(sheetId);
+    const snap = await ref.get();
+
+    const now = new Date();
+
+    if (!snap.exists) {
+      // crée puis lock
+      const doc = {
+        ...meta,
+        id: sheetId,
+        locked: true,
+        lockedAt: now,
+        createdAt: now,
+        updatedAt: now,
+        entries: {},
+      };
+      await ref.set(doc);
+      return res.json({ sheet: doc });
+    }
+
+    const data = snap.data() || {};
+    if (data.locked) {
+      return res.json({ sheet: { id: sheetId, ...data } });
+    }
+
+    await ref.update({
+      locked: true,
+      lockedAt: now,
+      updatedAt: now,
+      subjectLabel: meta.subjectLabel || data.subjectLabel || "",
+      scaleMax: Number(meta.scaleMax) || data.scaleMax || 20,
     });
 
-    // Convertir en tableau et trier
-    const groups = Array.from(map.values());
-
-    // Trier les étudiants dans chaque groupe
-    groups.forEach((g) => {
-      g.students.sort((a, b) => {
-        const lnA = (a.lastName || "").toUpperCase();
-        const lnB = (b.lastName || "").toUpperCase();
-        const lastNameCompare = lnA.localeCompare(lnB);
-        if (lastNameCompare !== 0) return lastNameCompare;
-        return (a.firstName || "").localeCompare(b.firstName || "");
-      });
-    });
-
-    // Trier les groupes
-    groups.sort((a, b) => {
-      // D'abord par année académique
-      const yearCompare = (a.academicYear || "").localeCompare(b.academicYear || "");
-      if (yearCompare !== 0) return yearCompare;
-      
-      // Puis par filière
-      const filiereCompare = (a.filiere || "").localeCompare(b.filiere || "");
-      if (filiereCompare !== 0) return filiereCompare;
-      
-      // Puis par spécialité
-      const specialiteCompare = (a.specialite || "").localeCompare(b.specialite || "");
-      if (specialiteCompare !== 0) return specialiteCompare;
-      
-      // Puis par option
-      const optionCompare = (a.option || "").localeCompare(b.option || "");
-      if (optionCompare !== 0) return optionCompare;
-      
-      // Puis par année d'étude
-      return Number(a.studyYear || 0) - Number(b.studyYear || 0);
-    });
-
-    res.json({ groups });
-  } catch (err) {
-    console.error("Erreur GET /notes/preview", err);
-    res.status(500).json({ error: "Erreur serveur" });
+    const fresh = await ref.get();
+    res.json({ sheet: { id: sheetId, ...(fresh.data() || {}) } });
+  } catch (e) {
+    console.error("POST /notes/sheet/lock error", e);
+    res.status(500).json({ error: "Erreur serveur." });
   }
 });
 
