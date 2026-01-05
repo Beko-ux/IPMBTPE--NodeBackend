@@ -279,7 +279,13 @@ async function loadCatalogMap({ studyYear, cycle }) {
   return resolveCode;
 }
 
-async function safeQueryNotesForMatrix({ classId, academicYear, semester, exam, session }) {
+async function safeQueryNotesForMatrix({
+  classId,
+  academicYear,
+  semester,
+  exam,
+  session,
+}) {
   const limit = 10000;
   const ay = normalizeAcademicYear(academicYear);
 
@@ -375,21 +381,33 @@ router.get("/notes-matrix", async (req, res) => {
     session = cleanStr(session);
 
     if (!classId) return res.status(400).json({ error: "classId est requis." });
-    if (!academicYear) return res.status(400).json({ error: "academicYear est requis." });
-    if (!semester) return res.status(400).json({ error: "semester est requis (S1/S2)." });
-    if (!exam) return res.status(400).json({ error: "exam est requis (CC/SN/...)." });
-    if (!session) return res.status(400).json({ error: "session est requis (Principale/Rattrapage/...)." });
+    if (!academicYear)
+      return res.status(400).json({ error: "academicYear est requis." });
+    if (!semester)
+      return res.status(400).json({ error: "semester est requis (S1/S2)." });
+    if (!exam)
+      return res.status(400).json({ error: "exam est requis (CC/SN/...)." });
+    if (!session)
+      return res.status(400).json({
+        error: "session est requis (Principale/Rattrapage/...).",
+      });
 
     // 1) students
     const students = await safeQueryStudents({ classId, academicYear });
     students.sort((a, b) => getFullName(a).localeCompare(getFullName(b)));
 
     // 2) subjects
-    const subjects = await safeQuerySubjectsForMatrix({ classId, academicYear, semester });
+    const subjects = await safeQuerySubjectsForMatrix({
+      classId,
+      academicYear,
+      semester,
+    });
 
     // determine studyYear & cycle
     const pickedStudyYear = (() => {
-      const v = subjects.find((s) => s.studyYear !== null && s.studyYear !== undefined)?.studyYear;
+      const v = subjects.find(
+        (s) => s.studyYear !== null && s.studyYear !== undefined
+      )?.studyYear;
       const n = Number(v);
       return Number.isNaN(n) ? null : n;
     })();
@@ -425,7 +443,9 @@ router.get("/notes-matrix", async (req, res) => {
     subjectCols.forEach((s) => subjectIdToCode.set(s.id, cleanStr(s.code)));
 
     const labelToCode = new Map();
-    subjectCols.forEach((s) => labelToCode.set(normalizeKey(s.label), cleanStr(s.code)));
+    subjectCols.forEach((s) =>
+      labelToCode.set(normalizeKey(s.label), cleanStr(s.code))
+    );
 
     // 4) notes modernes
     const notes = await safeQueryNotesForMatrix({
@@ -444,8 +464,10 @@ router.get("/notes-matrix", async (req, res) => {
       if (!sid) return;
 
       let code = cleanStr(n.subjectCode);
-      if (!code && n.subjectId) code = cleanStr(subjectIdToCode.get(n.subjectId) || "");
-      if (!code && n.subjectLabel) code = cleanStr(labelToCode.get(normalizeKey(n.subjectLabel)) || "");
+      if (!code && n.subjectId)
+        code = cleanStr(subjectIdToCode.get(n.subjectId) || "");
+      if (!code && n.subjectLabel)
+        code = cleanStr(labelToCode.get(normalizeKey(n.subjectLabel)) || "");
       if (!code) return;
 
       if (!values[sid]) values[sid] = {};
@@ -468,6 +490,44 @@ router.get("/notes-matrix", async (req, res) => {
           values[sid][code] = legacyValues[sid][code];
         }
       }
+    }
+
+    // ------------------------------------------------------------
+    // ✅ NEW: masquer les colonnes UE où AUCUN étudiant n'a composé
+    // (c.-à-d. aucune valeur non vide pour ce code, pour ce filtre
+    //  academicYear/classId/semester/exam/session)
+    // ------------------------------------------------------------
+    const hasAnyValueForCode = (code) => {
+      const c = cleanStr(code);
+      if (!c) return false;
+      for (const sid of Object.keys(values)) {
+        const v = values?.[sid]?.[c];
+        if (v === undefined || v === null) continue;
+        const s = String(v).trim();
+        if (s !== "") return true;
+      }
+      return false;
+    };
+
+    const keptCodes = new Set();
+
+    // On garde uniquement les matières qui ont un code ET au moins une note
+    subjectCols = subjectCols.filter((s) => {
+      const code = cleanStr(s.code);
+      if (!code) return false;
+      const ok = hasAnyValueForCode(code);
+      if (ok) keptCodes.add(code);
+      return ok;
+    });
+
+    // On prune aussi values pour éviter d'envoyer des colonnes inutiles
+    for (const sid of Object.keys(values)) {
+      const row = values[sid] || {};
+      const pruned = {};
+      for (const code of Object.keys(row)) {
+        if (keptCodes.has(code)) pruned[code] = row[code];
+      }
+      values[sid] = pruned;
     }
 
     // ✅ debug counts: combien de notes au total (pour aider ton UI)
