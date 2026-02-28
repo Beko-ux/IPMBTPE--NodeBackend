@@ -36,7 +36,7 @@ router.get("/", async (req, res) => {
         if (ks.includes(q)) out.push({ id: doc.id, ...d });
       }
     });
-
+const cache = new NodeCache({ stdTTL: 900 }); // 15 min
     res.json(out);
   } catch (err) {
     console.error(err);
