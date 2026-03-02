@@ -3,32 +3,43 @@ const express = require("express");
 const router = express.Router();
 const { db } = require("../src/firebase");
 
-// sous-routes
+// sous-routes (si tu veux les garder montées)
 const subjectsRouter = require("./subjects");
 const notesRouter = require("./notes");
 const modulesRouter = require("./modules");
 const classesRouter = require("./classes");
 
-/* utils */
+/* ────────────────────────────────────────────────────────────── */
+/* Utils                                                         */
+/* ────────────────────────────────────────────────────────────── */
 function cleanStr(x) {
   return (x ?? "").toString().trim();
 }
+
 function normalizeAcademicYear(y) {
   const s = cleanStr(y);
   if (!s) return "";
-  return s.replace(/[–—]/g, "-").replace(/\s*\/\s*/g, "-").replace(/\s*-\s*/g, "-");
+  return s
+    .replace(/[–—]/g, "-")
+    .replace(/\s*\/\s*/g, "-")
+    .replace(/\s*-\s*/g, "-");
 }
+
 function normalizeKey(str) {
   return cleanStr(str)
     .toLowerCase()
     .normalize("NFD")
     .replace(/[\u0300-\u036f]/g, "");
 }
+
 function parseCompositeClassId(classId) {
   const raw = cleanStr(classId);
   if (!raw) return null;
+
+  // attendu: academicYear|filiere|specialiteCode|optionCode|cycle|studyYear
   const parts = raw.split("|");
   if (parts.length < 6) return null;
+
   const [academicYear, filiere, specialiteCode, optionCode, cycle, studyYear] = parts;
   return {
     academicYear: normalizeAcademicYear(academicYear),
@@ -39,11 +50,13 @@ function parseCompositeClassId(classId) {
     studyYear: cleanStr(studyYear),
   };
 }
+
 function toNumberOrNull(v) {
   if (v === null || v === undefined || v === "") return null;
-  const n = Number(v);
+  const n = Number(String(v).replace(",", "."));
   return Number.isFinite(n) ? n : null;
 }
+
 function computeNF(cc, sn) {
   const a = toNumberOrNull(cc);
   const b = toNumberOrNull(sn);
@@ -53,6 +66,9 @@ function computeNF(cc, sn) {
   return 0.3 * ccV + 0.7 * snV;
 }
 
+/* ────────────────────────────────────────────────────────────── */
+/* Catalog resolver (label -> code)                               */
+/* ────────────────────────────────────────────────────────────── */
 async function loadSubjectsCatalogResolver({ studyYear, cycle }) {
   const snap = await db.collection("subjects_catalog").orderBy("updatedAt", "desc").limit(8000).get();
   const map = new Map();
@@ -83,22 +99,27 @@ async function loadSubjectsCatalogResolver({ studyYear, cycle }) {
   };
 }
 
-// ✅ helper: compare subject to class composite
+/* ────────────────────────────────────────────────────────────── */
+/* Subject matches class composite                                */
+/* ────────────────────────────────────────────────────────────── */
 function subjectMatchesClass(subject, ck) {
   const s = subject || {};
+
   if (cleanStr(s.filiere) && cleanStr(s.filiere) !== ck.filiere) return false;
   if (cleanStr(s.specialiteCode) && cleanStr(s.specialiteCode) !== ck.specialiteCode) return false;
 
-  // optionCode: si tu l’utilises vraiment dans subjects
+  // optionCode: on ne filtre que si subject.optionCode existe
   if (cleanStr(ck.optionCode) && cleanStr(s.optionCode) && cleanStr(s.optionCode) !== ck.optionCode) return false;
 
-  // cycle / studyYear
   if (cleanStr(s.cycle) && cleanStr(s.cycle) !== ck.cycle) return false;
   if (s.studyYear != null && String(s.studyYear).trim() !== String(ck.studyYear).trim()) return false;
 
   return true;
 }
 
+/* ────────────────────────────────────────────────────────────── */
+/* GET /proces-verbal/matrix                                      */
+/* ────────────────────────────────────────────────────────────── */
 router.get("/matrix", async (req, res) => {
   try {
     const academicYear = normalizeAcademicYear(req.query.academicYear);
@@ -109,8 +130,9 @@ router.get("/matrix", async (req, res) => {
     if (!academicYear) return res.status(400).json({ error: "academicYear requis." });
     if (!classId) return res.status(400).json({ error: "classId requis." });
     if (!["S1", "S2"].includes(semester)) return res.status(400).json({ error: "semester invalide (S1/S2)." });
-    if (!["Principale", "Rattrapage"].includes(session))
+    if (!["Principale", "Rattrapage"].includes(session)) {
       return res.status(400).json({ error: "session invalide (Principale/Rattrapage)." });
+    }
 
     const ck = parseCompositeClassId(classId);
     if (!ck) {
@@ -120,11 +142,20 @@ router.get("/matrix", async (req, res) => {
     }
     ck.academicYear = academicYear;
 
-    // 1) Students
-    const snapStudents = await db.collection("students").where("academicYear", "==", academicYear).limit(8000).get();
+    // ✅ classKey modules (format modules.js)
+    const classKeyForModules = `${ck.filiere}::${ck.specialiteCode}::${ck.studyYear}::${ck.cycle || ""}`;
+
+    /* ------------------ 1) Students (SAFE) ------------------ */
+    const snapStudents = await db
+      .collection("students")
+      .where("academicYear", "==", academicYear)
+      .limit(8000)
+      .get();
+
     const students = [];
     snapStudents.forEach((doc) => {
       const s = doc.data() || {};
+
       if (cleanStr(s.filiere) !== ck.filiere) return;
       if (cleanStr(s.specialiteCode) !== ck.specialiteCode) return;
       if (cleanStr(s.optionCode) !== ck.optionCode) return;
@@ -143,34 +174,32 @@ router.get("/matrix", async (req, res) => {
         fullName,
       });
     });
+
     students.sort((a, b) => (a.fullName || "").localeCompare(b.fullName || ""));
 
-    // 2) Modules (UE) => PRIORITÉ
-    // on lit modules filtrés par classe (filiere/specialiteCode/studyYear/cycle)
-    let modules = [];
-    {
-      let q = db.collection("modules").where("filiere", "==", ck.filiere).where("specialiteCode", "==", ck.specialiteCode);
-      q = q.where("studyYear", "==", Number(ck.studyYear));
-      if (cleanStr(ck.cycle) !== "") q = q.where("cycle", "==", ck.cycle);
-      const snapModules = await q.limit(2000).get();
+    /* ------------------ 2) Modules (SAFE: 1 where) ------------------ */
+    const snapModules = await db
+      .collection("modules")
+      .where("classKey", "==", classKeyForModules)
+      .limit(2000)
+      .get();
 
-      snapModules.forEach((docSnap) => {
-        const d = docSnap.data() || {};
-        const code = cleanStr(d.code);
-        if (!code) return;
-        modules.push({
-          code,
-          label: cleanStr(d.label) || code,
-          credits: Number(d.credits ?? 0) || 0,
-        });
+    const modules = [];
+    snapModules.forEach((docSnap) => {
+      const d = docSnap.data() || {};
+      const code = cleanStr(d.code);
+      if (!code) return;
+      modules.push({
+        code,
+        label: cleanStr(d.label) || code,
+        credit: Number(d.credit ?? d.credits ?? d.ects ?? 0) || 0,
       });
-
-      modules.sort((a, b) => a.code.localeCompare(b.code));
-    }
+    });
+    modules.sort((a, b) => a.code.localeCompare(b.code));
 
     const moduleLabelByCode = new Map(modules.map((m) => [m.code, m.label]));
 
-    // 3) Subjects (ECUE)
+    /* ------------------ 3) Subjects (scan + filter) ------------------ */
     const snapSubjects = await db.collection("subjects").orderBy("createdAt", "desc").limit(8000).get();
 
     const resolver = await loadSubjectsCatalogResolver({
@@ -183,21 +212,20 @@ router.get("/matrix", async (req, res) => {
       const d = docSnap.data() || {};
       if (d.isArchived) return;
 
-      // ✅ filtre par classe réelle
       if (!subjectMatchesClass(d, ck)) return;
 
-      // semestre (si le subject a semester/semesterMode)
       const sem = cleanStr(d.semesterMode || d.semester || "");
       if (sem && sem !== "S1S2" && sem !== semester) return;
 
-      const label = cleanStr(d.ueLabel || d.label || d.name || "");
+      const label = cleanStr(d.label || d.ueLabel || d.name || d.ecTitle || "");
       if (!label) return;
 
-      let code = cleanStr(d.code || d.subjectCode || d.ecueCode || "");
+      // ✅ code ECUE (doit matcher notes.subjectCode)
+      let code = cleanStr(d.subjectCode || d.ecueCode || d.code || "");
       if (!code) code = resolver(label) || "";
+      code = cleanStr(code);
       if (!code) return;
 
-      // module info (priorité modules collection, sinon subject)
       const moduleCode = cleanStr(d.moduleCode || "");
       const moduleLabel =
         (moduleCode && (moduleLabelByCode.get(moduleCode) || cleanStr(d.moduleLabel || ""))) || "";
@@ -206,16 +234,13 @@ router.get("/matrix", async (req, res) => {
         id: docSnap.id,
         code,
         label,
-        coefficient: d.coefficient ?? 1,
-        credits: d.credits ?? 0,
-        semester: d.semester ?? semester,
-        academicYear: d.academicYear ?? academicYear,
+        coefficient: Number(d.coefficient ?? 1) || 1,
+        credits: Number(d.credits ?? 0) || 0,
         moduleCode: moduleCode || null,
         moduleLabel: moduleLabel || null,
       });
     });
 
-    // tri: modules d’abord, puis code ECUE
     subjects.sort((a, b) => {
       const ma = cleanStr(a.moduleCode);
       const mb = cleanStr(b.moduleCode);
@@ -226,21 +251,45 @@ router.get("/matrix", async (req, res) => {
       return cleanStr(a.code).localeCompare(cleanStr(b.code));
     });
 
-    const ecueCodes = subjects.map((s) => s.code);
+    const ecueSet = new Set(subjects.map((s) => s.code));
 
-    // 4) Notes (CC + SN) (classe composite)
-    const snapNotes = await db
-      .collection("notes")
-      .where("academicYear", "==", academicYear)
-      .where("classId", "==", classId)
-      .where("semester", "==", semester)
-      .where("session", "==", session)
-      .limit(20000)
-      .get();
+    /* ------------------ 4) Notes (try ideal, fallback scan) ------------------ */
+    let snapNotes;
+
+    try {
+      // ✅ idéal (peut demander index composite)
+      snapNotes = await db
+        .collection("notes")
+        .where("academicYear", "==", academicYear)
+        .where("classId", "==", classId)
+        .where("semester", "==", semester)
+        .where("session", "==", session)
+        .limit(20000)
+        .get();
+    } catch (err) {
+      console.warn(
+        "[GET /proces-verbal/matrix] Fallback notes scan (index composite manquant probable):",
+        err?.message || err
+      );
+
+      // ✅ fallback: scan par academicYear seulement puis filtre Node
+      snapNotes = await db
+        .collection("notes")
+        .where("academicYear", "==", academicYear)
+        .limit(40000)
+        .get();
+    }
 
     const values = {};
+
     snapNotes.forEach((doc) => {
       const n = doc.data() || {};
+
+      // fallback filter (si on a scanné)
+      if (cleanStr(n.classId) !== classId) return;
+      if (cleanStr(n.semester) !== semester) return;
+      if (cleanStr(n.session) !== session) return;
+
       const exam = cleanStr(n.exam);
       if (exam !== "CC" && exam !== "SN") return;
 
@@ -248,8 +297,7 @@ router.get("/matrix", async (req, res) => {
       const code = cleanStr(n.subjectCode);
       if (!studentId || !code) return;
 
-      // ✅ ignore hors PV
-      if (ecueCodes.length && !ecueCodes.includes(code)) return;
+      if (ecueSet.size && !ecueSet.has(code)) return;
 
       const v = toNumberOrNull(n.value);
       if (v === null) return;
@@ -277,7 +325,7 @@ router.get("/matrix", async (req, res) => {
     return res.json({
       meta: { academicYear, classId, semester, session },
       students,
-      modules, // ✅ utile si tu veux afficher “modules/pages”
+      modules,
       subjects,
       values,
       stats: { students: students.length, subjects: subjects.length, notes: notesCount },
@@ -288,7 +336,7 @@ router.get("/matrix", async (req, res) => {
   }
 });
 
-// mount other routes
+// (Optionnel) mount other routes
 router.use("/subjects", subjectsRouter);
 router.use("/notes", notesRouter);
 router.use("/modules", modulesRouter);

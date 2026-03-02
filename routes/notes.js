@@ -4,10 +4,7 @@ const router = express.Router();
 const { db } = require("../src/firebase");
 
 /* ------------------ utils ------------------ */
-
-function cleanStr(x) {
-  return (x ?? "").toString().trim();
-}
+function cleanStr(x) { return (x ?? "").toString().trim(); }
 
 function normalizeAcademicYear(y) {
   const s = cleanStr(y);
@@ -16,10 +13,7 @@ function normalizeAcademicYear(y) {
 }
 
 function safePart(v) {
-  return String(v || "")
-    .trim()
-    .replace(/[\/\\?#\[\]]/g, "_")
-    .replace(/\s+/g, "_");
+  return String(v || "").trim().replace(/[\/\\?#\[\]]/g, "_").replace(/\s+/g, "_");
 }
 
 // Id stable pour éviter doublons lors des mises à jour
@@ -35,9 +29,7 @@ function buildNoteDocId({ academicYear, classId, semester, exam, session, ecueCo
   ].join("__");
 }
 
-function toSessionLabelFromMode(mode) {
-  return mode === "retake" ? "Rattrapage" : "Principale";
-}
+function toSessionLabelFromMode(mode) { return mode === "retake" ? "Rattrapage" : "Principale"; }
 
 function normalizeMode(raw) {
   const m = String(raw || "").trim().toLowerCase();
@@ -65,30 +57,18 @@ async function loadEvaluation(evaluationId) {
   return { id, ...(snap.data() || {}) };
 }
 
-// ✅ NOUVEAU : anonymats par session (examId) => collection evaluation_session_anonymats
+// ✅ anonymats par session (examId) => collection evaluation_session_anonymats
 async function loadAnonMapByExamId(examId) {
   const id = cleanStr(examId);
   const anonToStudent = new Map();
   const studentToAnon = new Map();
-
   if (!id) return { anonToStudent, studentToAnon };
 
   // support 2 modèles:
   // - champ sessionId == examId (ancienne version)
   // - champ examId == examId (nouvelle version)
-  let snap = await db
-    .collection("evaluation_session_anonymats")
-    .where("sessionId", "==", id)
-    .limit(8000)
-    .get();
-
-  if (snap.empty) {
-    snap = await db
-      .collection("evaluation_session_anonymats")
-      .where("examId", "==", id)
-      .limit(8000)
-      .get();
-  }
+  let snap = await db.collection("evaluation_session_anonymats").where("sessionId", "==", id).limit(8000).get();
+  if (snap.empty) snap = await db.collection("evaluation_session_anonymats").where("examId", "==", id).limit(8000).get();
 
   snap.forEach((d) => {
     const x = d.data() || {};
@@ -102,56 +82,28 @@ async function loadAnonMapByExamId(examId) {
   return { anonToStudent, studentToAnon };
 }
 
-function pickAnonCode(n) {
-  return cleanStr(n?.anonCode || n?.anonymat || n?.code);
-}
+function pickAnonCode(n) { return cleanStr(n?.anonCode || n?.anonymat || n?.code); }
 
 /* ------------------------------------------------------------
  * 1) COMPAT: POST /notes (enregistrer UNE note) => collection "notes"
  * ------------------------------------------------------------ */
 
 async function upsertSingleNote({
-  studentId,
-  classId,
-  academicYear,
-  semester,
-  exam,
-  session,
-  ecueCode,
-  ecueLabel,
-  ecueId,
-  moduleCode,
-  moduleLabel,
-  value,
-  // optional
-  examId,
-  anonCode,
+  studentId, classId, academicYear, semester, exam, session,
+  ecueCode, ecueLabel, ecueId, moduleCode, moduleLabel, value,
+  // optional anonymat
+  examId, anonCode,
 }) {
   const ay = normalizeAcademicYear(academicYear);
+
   const docId = buildNoteDocId({
-    academicYear: ay,
-    classId,
-    semester,
-    exam,
-    session,
-    ecueCode,
-    studentId,
+    academicYear: ay, classId, semester, exam, session, ecueCode, studentId,
   });
 
   const noteDoc = {
-    studentId,
-    classId,
-    academicYear: ay,
-    semester,
-    exam,
-    session,
-
-    subjectCode: ecueCode,
-    subjectLabel: ecueLabel || null,
-    subjectId: ecueId || null,
-
-    moduleCode: moduleCode || null,
-    moduleLabel: moduleLabel || null,
+    studentId, classId, academicYear: ay, semester, exam, session,
+    subjectCode: ecueCode, subjectLabel: ecueLabel || null, subjectId: ecueId || null,
+    moduleCode: moduleCode || null, moduleLabel: moduleLabel || null,
 
     // ✅ traces anonymat (optionnel)
     examId: examId || null,
@@ -164,7 +116,6 @@ async function upsertSingleNote({
   const ref = db.collection("notes").doc(docId);
   const snap = await ref.get();
   if (!snap.exists) noteDoc.createdAt = new Date().toISOString();
-
   await ref.set(noteDoc, { merge: true });
   return { id: docId };
 }
@@ -194,18 +145,10 @@ router.post("/", async (req, res) => {
     }
 
     const num = normalizeNumber(value, 20);
+
     await upsertSingleNote({
-      studentId,
-      classId,
-      academicYear,
-      semester,
-      exam,
-      session,
-      ecueCode,
-      ecueLabel,
-      ecueId,
-      moduleCode,
-      moduleLabel,
+      studentId, classId, academicYear, semester, exam, session,
+      ecueCode, ecueLabel, ecueId, moduleCode, moduleLabel,
       value: num,
     });
 
@@ -226,20 +169,9 @@ router.post("/", async (req, res) => {
 const SHEETS_COL = "note_sheets";
 
 function buildSheetId({ academicYear, classId, semester, examType, subjectId, evaluationId, examId }) {
-  const base = [
-    safePart(academicYear),
-    safePart(classId),
-    safePart(semester),
-    safePart(examType),
-    safePart(subjectId),
-  ].join("__");
-
-  // ✅ nouveau : anonymat session => séparation par examId
-  if (examId) return `${base}__EXAM__${safePart(examId)}`;
-
-  // ✅ compat legacy : si evaluationId, éviter collision feuille nominative
-  if (evaluationId) return `${base}__EVAL__${safePart(evaluationId)}`;
-
+  const base = [safePart(academicYear), safePart(classId), safePart(semester), safePart(examType), safePart(subjectId)].join("__");
+  if (examId) return `${base}__EXAM__${safePart(examId)}`;       // ✅ nouveau: anonymat session
+  if (evaluationId) return `${base}__EVAL__${safePart(evaluationId)}`; // compat legacy
   return base;
 }
 
@@ -264,11 +196,9 @@ function computeStatus(noteFinal) {
 function bestOf(main, retake) {
   const a = main === null || main === undefined ? null : Number(main);
   const b = retake === null || retake === undefined ? null : Number(retake);
-
   if (a === null && b === null) return null;
   if (a === null) return Number.isNaN(b) ? null : b;
   if (b === null) return Number.isNaN(a) ? null : a;
-
   if (Number.isNaN(a) && Number.isNaN(b)) return null;
   if (Number.isNaN(a)) return b;
   if (Number.isNaN(b)) return a;
@@ -297,27 +227,14 @@ function normalizeMeta(q) {
 
   const scaleMax = q.scaleMax !== undefined && q.scaleMax !== "" ? Number(q.scaleMax) : 20;
 
-  // legacy
-  const evaluationId = cleanStr(q.evaluationId);
-
-  // ✅ session anonymat
-  const examId = cleanStr(q.examId);
+  const evaluationId = cleanStr(q.evaluationId); // legacy
+  const examId = cleanStr(q.examId);            // ✅ session anonymat
 
   return {
-    academicYear,
-    classId,
-    semester,
-    examType,
-
-    subjectId,
-    subjectLabel,
-    subjectCode,
-
-    moduleCode,
-    moduleLabel,
-
+    academicYear, classId, semester, examType,
+    subjectId, subjectLabel, subjectCode,
+    moduleCode, moduleLabel,
     scaleMax: Number.isNaN(scaleMax) ? 20 : scaleMax,
-
     evaluationId: evaluationId || null,
     examId: examId || null,
   };
@@ -338,6 +255,8 @@ function validateMeta(meta) {
  * GET /notes/sheet
  * - nominatif: entries key = studentKey (studentId ou matricule)
  * - anonyme (examId): entries key = anonCode
+ *
+ * ✅ CORRIGÉ : si examId fourni mais pas d’anonymats => 400 (au lieu de créer une fiche vide)
  */
 router.get("/sheet", async (req, res) => {
   try {
@@ -345,8 +264,17 @@ router.get("/sheet", async (req, res) => {
     const err = validateMeta(meta);
     if (err) return res.status(400).json({ error: err });
 
-    // anonymat si examId fourni (prioritaire)
     const isAnonymousByExam = !!meta.examId;
+
+    // ✅ PATCH (corrigé) : imposer anonymats si examId fourni
+    if (isAnonymousByExam) {
+      const { anonToStudent } = await loadAnonMapByExamId(meta.examId);
+      if (anonToStudent.size === 0) {
+        return res.status(400).json({
+          error: "Mode ANONYME: aucun anonymat trouvé pour cette session (examId). Va dans Anonymats → Générer anonymats.",
+        });
+      }
+    }
 
     // legacy: si evaluationId fourni et evaluation.isAnonymous
     const evaluation = meta.evaluationId ? await loadEvaluation(meta.evaluationId) : null;
@@ -354,11 +282,7 @@ router.get("/sheet", async (req, res) => {
 
     const isAnonymous = isAnonymousByExam || isAnonymousLegacy;
 
-    const sheetId = buildSheetId({
-      ...meta,
-      evaluationId: meta.evaluationId,
-      examId: meta.examId,
-    });
+    const sheetId = buildSheetId({ ...meta, evaluationId: meta.evaluationId, examId: meta.examId });
 
     const ref = db.collection(SHEETS_COL).doc(sheetId);
     const snap = await ref.get();
@@ -368,13 +292,9 @@ router.get("/sheet", async (req, res) => {
       const doc = {
         ...meta,
         id: sheetId,
-
-        // trace
         evaluationId: meta.evaluationId || null,
         examId: meta.examId || null,
-
         isAnonymous,
-
         locked: false,
         lockedAt: null,
         createdAt: now,
@@ -389,43 +309,22 @@ router.get("/sheet", async (req, res) => {
     const patch = {};
 
     // Mise à jour douce des labels/codes si fourni
-    if (meta.subjectLabel && data.subjectLabel !== meta.subjectLabel) {
-      patch.subjectLabel = meta.subjectLabel;
-      data.subjectLabel = meta.subjectLabel;
-    }
-    if (meta.subjectCode && data.subjectCode !== meta.subjectCode) {
-      patch.subjectCode = meta.subjectCode;
-      data.subjectCode = meta.subjectCode;
-    }
-    if (meta.moduleCode && data.moduleCode !== meta.moduleCode) {
-      patch.moduleCode = meta.moduleCode;
-      data.moduleCode = meta.moduleCode;
-    }
-    if (meta.moduleLabel && data.moduleLabel !== meta.moduleLabel) {
-      patch.moduleLabel = meta.moduleLabel;
-      data.moduleLabel = meta.moduleLabel;
-    }
+    if (meta.subjectLabel && data.subjectLabel !== meta.subjectLabel) { patch.subjectLabel = meta.subjectLabel; data.subjectLabel = meta.subjectLabel; }
+    if (meta.subjectCode && data.subjectCode !== meta.subjectCode) { patch.subjectCode = meta.subjectCode; data.subjectCode = meta.subjectCode; }
+    if (meta.moduleCode && data.moduleCode !== meta.moduleCode) { patch.moduleCode = meta.moduleCode; data.moduleCode = meta.moduleCode; }
+    if (meta.moduleLabel && data.moduleLabel !== meta.moduleLabel) { patch.moduleLabel = meta.moduleLabel; data.moduleLabel = meta.moduleLabel; }
 
     // cohérence anonymat
-    if (data.isAnonymous !== isAnonymous) {
-      patch.isAnonymous = isAnonymous;
-      data.isAnonymous = isAnonymous;
-    }
-    if (meta.examId && data.examId !== meta.examId) {
-      patch.examId = meta.examId;
-      data.examId = meta.examId;
-    }
-    if (meta.evaluationId && data.evaluationId !== meta.evaluationId) {
-      patch.evaluationId = meta.evaluationId;
-      data.evaluationId = meta.evaluationId;
-    }
+    if (data.isAnonymous !== isAnonymous) { patch.isAnonymous = isAnonymous; data.isAnonymous = isAnonymous; }
+    if (meta.examId && data.examId !== meta.examId) { patch.examId = meta.examId; data.examId = meta.examId; }
+    if (meta.evaluationId && data.evaluationId !== meta.evaluationId) { patch.evaluationId = meta.evaluationId; data.evaluationId = meta.evaluationId; }
 
     if (Object.keys(patch).length) {
       patch.updatedAt = new Date();
       await ref.update(patch);
     }
 
-    // ✅ privacy : si anonyme, on renvoie entries sans noms/matricules
+    // ✅ privacy : si anonyme, renvoyer entries sans noms/matricules
     if (data.isAnonymous) {
       const safeEntries = {};
       const entries = data.entries || {};
@@ -465,9 +364,7 @@ router.post("/sheet/save", async (req, res) => {
     if (err) return res.status(400).json({ error: err });
 
     const mode = normalizeMode(b.mode || b.sessionType || "main");
-    if (!["main", "retake"].includes(mode)) {
-      return res.status(400).json({ error: "mode invalide (main|retake)." });
-    }
+    if (!["main", "retake"].includes(mode)) return res.status(400).json({ error: "mode invalide (main|retake)." });
 
     const notesArr = Array.isArray(b.notes) ? b.notes : [];
     if (notesArr.length === 0) return res.status(400).json({ error: "Aucune note fournie." });
@@ -517,14 +414,13 @@ router.post("/sheet/save", async (req, res) => {
     }
 
     if (sheet.locked && mode === "main") {
-      return res.status(403).json({
-        error: "Fiche verrouillée : impossible de modifier les notes principales.",
-      });
+      return res.status(403).json({ error: "Fiche verrouillée : impossible de modifier les notes principales." });
     }
 
     const scaleMax = Number(meta.scaleMax) || 20;
     const entries = sheet.entries || {};
 
+    // ----------------- update sheet.entries -----------------
     for (const n of notesArr) {
       let studentId = cleanStr(n.studentId);
       const matricule = cleanStr(n.matricule);
@@ -532,7 +428,7 @@ router.post("/sheet/save", async (req, res) => {
 
       const anonCode = pickAnonCode(n);
 
-      // ✅ MODE ANONYME (examId) : key = anonCode
+      // key = anonCode en anonyme, sinon studentId/matricule
       let key = "";
 
       if (isAnonymousByExam) {
@@ -542,7 +438,6 @@ router.post("/sheet/save", async (req, res) => {
         studentId = sid;
         key = anonCode;
       } else {
-        // nominatif
         key = studentId || matricule;
       }
 
@@ -609,10 +504,8 @@ router.post("/sheet/save", async (req, res) => {
     );
 
     /* ---------------- SYNC VERS "notes" ---------------- */
-
     const ecueCode = cleanStr(meta.subjectCode);
     const sessionLabel = toSessionLabelFromMode(mode);
-
     const batch = db.batch();
 
     for (const n of notesArr) {
@@ -749,13 +642,7 @@ router.post("/sheet/lock", async (req, res) => {
 /**
  * Aliases compat
  */
-router.post("/save", (req, res, next) => {
-  req.url = "/sheet/save";
-  next();
-});
-router.post("/lock", (req, res, next) => {
-  req.url = "/sheet/lock";
-  next();
-});
+router.post("/save", (req, res, next) => { req.url = "/sheet/save"; next(); });
+router.post("/lock", (req, res, next) => { req.url = "/sheet/lock"; next(); });
 
 module.exports = router;

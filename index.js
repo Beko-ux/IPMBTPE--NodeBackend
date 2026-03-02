@@ -1,9 +1,10 @@
-﻿// index.js
+﻿// index.js (UNIQUE serveur)
 require("dotenv").config();
 
 const express = require("express");
 const cors = require("cors");
 
+// Routes
 const documentsRoutes = require("./routes/documents");
 const classesRoutes = require("./routes/classes");
 const dashboardRoutes = require("./routes/dashboard");
@@ -11,12 +12,17 @@ const notesRoutes = require("./routes/notes");
 const subjectsRouter = require("./routes/subjects");
 const classReportsRoutes = require("./routes/classReports");
 const presencesRoutes = require("./routes/presences");
+const absencesRoutes = require("./routes/absences");
+const ecuesAdminRoutes = require("./routes/ecues-admin");
+
+const studentsRoutes = require("./routes/students");
+const scolariteRoutes = require("./routes/scolarite");
+const procesVerbalRoutes = require("./routes/procesVerbal");
+
 const modulesRoutes = require("./routes/modules");
 const modulesAdminRoutes = require("./routes/modules-admin");
-const procesVerbalRoutes = require("./routes/procesVerbal");
-const evaluationsRoutes = require("./routes/evaluations");
 
-const evaluationAnonymatsRoutes = require("./routes/evaluationAnonymats"); // alias -> evaluationSessionAnonymats
+const evaluationsRoutes = require("./routes/evaluations");
 const evaluationSessionsRoutes = require("./routes/evaluationSessions");
 const evaluationSessionItemsRoutes = require("./routes/evaluationSessionItems");
 const evaluationSessionAnonymatsRoutes = require("./routes/evaluationSessionAnonymats");
@@ -24,10 +30,16 @@ const evaluationSessionAnonymatsRoutes = require("./routes/evaluationSessionAnon
 const app = express();
 const PORT = Number(process.env.PORT || 4000);
 
-// body parser
-app.use(express.json({ limit: "2mb" }));
+/* ───────────────────────── Body parser ─────────────────────────
+   IMPORTANT: tu avais 5mb dans server.js (photoUrl base64).
+   On garde 5mb ici pour éviter les erreurs payload trop gros.
+*/
+app.use(express.json({ limit: process.env.JSON_LIMIT || "5mb" }));
 
-// CORS
+/* ───────────────────────── CORS ─────────────────────────
+   - Si CORS_ORIGIN absent -> on autorise tout (*)
+   - Sinon, liste séparée par virgule
+*/
 const allowedOrigins = process.env.CORS_ORIGIN
   ? process.env.CORS_ORIGIN.split(",").map((x) => x.trim()).filter(Boolean)
   : ["*"];
@@ -40,45 +52,39 @@ app.use(
       if (allowedOrigins.includes(origin)) return cb(null, true);
       return cb(new Error(`CORS blocked for origin: ${origin}`), false);
     },
+    credentials: true,
   })
 );
 
-// Health check
+/* ───────────────────────── Health ───────────────────────── */
 app.get("/health", (_req, res) => res.json({ ok: true }));
 
 /* ───────────────────────── Routes ───────────────────────── */
 app.use("/documents", documentsRoutes);
-app.use("/students", require("./routes/students"));
 app.use("/dashboard", dashboardRoutes);
 app.use("/notes", notesRoutes);
+
+app.use("/students", studentsRoutes);
+app.use("/scolarite", scolariteRoutes);
+app.use("/proces-verbal", procesVerbalRoutes);
+
 app.use("/classes", classesRoutes);
 app.use("/subjects", subjectsRouter);
 app.use("/class-reports", classReportsRoutes);
+
 app.use("/presences", presencesRoutes);
-app.use("/absences", require("./routes/absences"));
-app.use("/ecues-admin", require("./routes/ecues-admin"));
+app.use("/absences", absencesRoutes);
+app.use("/ecues-admin", ecuesAdminRoutes);
 
 // ✅ MODULES
 app.use("/modules", modulesRoutes);
 app.use("/modules-admin", modulesAdminRoutes);
 
-// ✅ SCOLARITE
-const scolariteRoutes = require("./routes/scolarite");
-app.use("/scolarite", scolariteRoutes);
-
-// ✅ PROCES VERBAL
-app.use("/proces-verbal", procesVerbalRoutes);
-
-// ✅ EVALUATIONS
+// ✅ EVALUATIONS (nouveau flux)
 app.use("/evaluations", evaluationsRoutes);
-
-// ✅ ANONYMATS (compat + new)
-app.use("/evaluation-anonymats", evaluationAnonymatsRoutes);
-app.use("/evaluation-session-anonymats", evaluationSessionAnonymatsRoutes);
-
-// ✅ Sessions
 app.use("/evaluation-sessions", evaluationSessionsRoutes);
 app.use("/evaluation-session-items", evaluationSessionItemsRoutes);
+app.use("/evaluation-session-anonymats", evaluationSessionAnonymatsRoutes);
 
 /* ───────────────────────── 404 handler ───────────────────────── */
 app.use((req, res) => {
