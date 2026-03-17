@@ -573,16 +573,15 @@ const router = express.Router();
 const { db } = require("../src/firebase");
 
 /**
- * ✅ Objectif (structure robuste PV ECUE):
- * - Colonnes = ECUE codes trouvés dans les NOTES (source de vérité)
- * - Labels = d'abord notes.subjectLabel, puis ecues.label (lookup), sinon code
- * - values[studentId][ECUE.code] = valeur
+ * ✅ Objectif :
+ * - /notes-matrix : matrice robuste des notes
+ * - /blank-sheet-subjects : matières par classe + semestre pour fiches vierges
  *
- * ✅ Conserve fallback legacy depuis note_sheets (si notes manquantes)
- * ✅ Supporte session legacy: main/principale + retake/rattrapage
+ * ✅ On NE touche PAS routes/subjects.js
+ * ✅ On ajoute une route dédiée pour éviter de casser le reste
  */
 
-// ------------------ helpers ------------------
+/* ------------------ helpers ------------------ */
 function cleanStr(x) {
   return (x ?? "").toString().trim();
 }
@@ -594,7 +593,6 @@ function normalizeKey(str) {
     .replace(/[\u0300-\u036f]/g, "");
 }
 
-// ✅ Normalise “2025/2026”, “2025 – 2026”, etc. => “2025-2026”
 function normalizeAcademicYear(y) {
   const s = cleanStr(y);
   if (!s) return "";
@@ -602,6 +600,25 @@ function normalizeAcademicYear(y) {
     .replace(/[–—]/g, "-")
     .replace(/\s*\/\s*/g, "-")
     .replace(/\s*-\s*/g, "-");
+}
+
+function normalizeSemester(v) {
+  const s = cleanStr(v).toUpperCase();
+  if (!s) return "";
+  if (s === "1" || s === "SEM1" || s === "SEMESTRE1" || s === "SEMESTRE 1") return "S1";
+  if (s === "2" || s === "SEM2" || s === "SEMESTRE2" || s === "SEMESTRE 2") return "S2";
+  if (s === "S1" || s === "S2" || s === "S1S2") return s;
+  return s;
+}
+
+function semesterMatches(subjectSemester, requestedSemester) {
+  const sm = normalizeSemester(subjectSemester || "S1");
+  const rq = normalizeSemester(requestedSemester || "S1");
+
+  if (!rq) return true;
+  if (rq === "S1") return sm === "S1" || sm === "S1S2";
+  if (rq === "S2") return sm === "S2" || sm === "S1S2";
+  return sm === rq;
 }
 
 function pickNoteValue(d) {
@@ -626,7 +643,6 @@ function getFullName(s) {
   return cleanStr(`${last} ${first}`);
 }
 
-// ✅ Parse le classId composite venant de /classes.js
 // format: academicYear|filiere|specialiteCode|optionCode|cycle|studyYear
 function parseCompositeClassId(classId) {
   const raw = cleanStr(classId);
@@ -635,8 +651,7 @@ function parseCompositeClassId(classId) {
   const parts = raw.split("|");
   if (parts.length < 6) return null;
 
-  const [academicYear, filiere, specialiteCode, optionCode, cycle, studyYear] =
-    parts;
+  const [academicYear, filiere, specialiteCode, optionCode, cycle, studyYear] = parts;
 
   return {
     academicYear: normalizeAcademicYear(academicYear),
@@ -648,18 +663,71 @@ function parseCompositeClassId(classId) {
   };
 }
 
-// ✅ normalise session: accepte "main/principale", "retake/rattrapage"
 function normalizeSessionLabel(raw) {
   const s = cleanStr(raw).toLowerCase();
   if (!s) return "";
   if (s === "main" || s === "principale") return "Principale";
   if (s === "retake" || s === "rattrapage") return "Rattrapage";
-  // sinon on garde tel quel mais on capitalise un peu
-  // (ex: "Session1" => "Session1")
   return cleanStr(raw);
 }
 
-// ------------------ fetch helpers (students) ------------------
+function normalizeLoose(v) {
+  const s = cleanStr(v);
+  if (!s) return "";
+  return s.replace(/\s+/g, " ");
+}
+
+function normalizeCode(v) {
+  const s = cleanStr(v);
+  if (!s) return "";
+  return s
+    .toUpperCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[\s\-_]+/g, "");
+}
+
+function buildClassKeyFromComposite(ck) {
+  if (!ck) return "";
+  return [
+    cleanStr(ck.academicYear),
+    cleanStr(ck.filiere),
+    cleanStr(ck.specialiteCode),
+    cleanStr(ck.optionCode),
+    cleanStr(ck.cycle),
+    cleanStr(ck.studyYear),
+  ].join("|");
+}
+
+function subjectDisplayLabel(s) {
+  return cleanStr(s.label || s.ueLabel || s.name || s.ecTitle || "");
+}
+
+function inferCycleLabel(cycleRaw) {
+  const c = cleanStr(cycleRaw);
+  const low = c.toLowerCase();
+  if (!c) return "";
+  if (low.includes("bts") || low.includes("hnd")) return "Cycle BTS / HND";
+  if (low.includes("ing")) return "Cycle INGÉNIEUR";
+  if (low.includes("master")) return "Master Professionnel";
+  if (low.includes("licence")) return "Licence Professionnelle";
+  if (low.includes("lmd")) return "Cycle LMD";
+  return c;
+}
+
+function uniqueBy(arr, fnKey) {
+  const seen = new Set();
+  const out = [];
+  for (const item of arr || []) {
+    const key = fnKey(item);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(item);
+  }
+  return out;
+}
+
+/* ------------------ fetch helpers (students) ------------------ */
 async function queryStudentsByCompositeClass({
   academicYear,
   filiere,
@@ -760,7 +828,74 @@ async function safeQueryStudents({ classId, academicYear }) {
   return out2;
 }
 
-// ------------------ notes helpers ------------------
+/* ------------------ subjects helpers ------------------ */
+async function safeQuerySubjectsForBlankSheet({ classId, academicYear, semester }) {
+  const limit = 8000;
+  const ck = parseCompositeClassId(classId);
+  const ay = normalizeAcademicYear(academicYear);
+  const sem = normalizeSemester(semester);
+
+  const snap = await db.collection("subjects").orderBy("createdAt", "desc").limit(limit).get();
+
+  let out = [];
+  snap.forEach((doc) => {
+    const s = doc.data() || {};
+
+    const label = subjectDisplayLabel(s);
+    if (!label) return;
+    if (s.isArchived) return;
+
+    const sAy = normalizeAcademicYear(s.academicYear || "");
+    const sSem = normalizeSemester(s.semesterMode || s.semester || "S1");
+
+    if (ay && sAy && sAy !== ay) return;
+    if (sem && !semesterMatches(sSem, sem)) return;
+
+    if (ck) {
+      if (ck.filiere && cleanStr(s.filiere) && cleanStr(s.filiere) !== ck.filiere) return;
+
+      const refKey = ck.optionCode || ck.specialiteCode || "";
+      const sRefKey = cleanStr(s.optionCode) || cleanStr(s.specialiteCode) || "";
+      if (refKey && sRefKey && sRefKey !== refKey) return;
+
+      if (ck.cycle && cleanStr(s.cycle) && cleanStr(s.cycle) !== ck.cycle) return;
+      if (ck.studyYear && cleanStr(s.studyYear) && cleanStr(s.studyYear) !== ck.studyYear) return;
+
+      const expectedClassKey = buildClassKeyFromComposite(ck);
+      if (cleanStr(s.classKey) && expectedClassKey && cleanStr(s.classKey) !== expectedClassKey) {
+        return;
+      }
+    }
+
+    out.push({
+      id: doc.id,
+      label,
+      code: cleanStr(s.subjectCode || s.ecueCode || s.code || ""),
+      credits: s.credits ?? null,
+      credit: s.credit ?? null,
+      semesterMode: sSem || "S1",
+      academicYear: sAy || null,
+      filiere: cleanStr(s.filiere) || null,
+      specialiteCode: cleanStr(s.specialiteCode) || null,
+      optionCode: cleanStr(s.optionCode) || null,
+      cycle: cleanStr(s.cycle) || null,
+      studyYear: s.studyYear ?? null,
+      classKey: cleanStr(s.classKey) || null,
+      classId: cleanStr(s.classId) || null,
+      moduleCode: cleanStr(s.moduleCode) || null,
+      moduleLabel: cleanStr(s.moduleLabel) || null,
+      isOptional: !!s.isOptional,
+    });
+  });
+
+  // dédoublonnage souple par label + semestre
+  out = uniqueBy(out, (x) => `${normalizeKey(x.label)}__${normalizeSemester(x.semesterMode)}`);
+
+  out.sort((a, b) => String(a.label).localeCompare(String(b.label)));
+  return out;
+}
+
+/* ------------------ notes helpers ------------------ */
 async function safeQueryNotesForMatrix({
   classId,
   academicYear,
@@ -774,7 +909,6 @@ async function safeQueryNotesForMatrix({
 
   let snap;
   try {
-    // ⚠️ on évite les combos where multiples (index) -> on filtre en JS comme ton style "robuste"
     let q = db.collection("notes").where("classId", "==", classId);
     if (ay) q = q.where("academicYear", "==", ay);
     snap = await q.limit(limit).get();
@@ -797,14 +931,15 @@ async function safeQueryNotesForMatrix({
     if (sessionNorm && se !== sessionNorm) return;
 
     const subjectCode = cleanStr(x.subjectCode || x.ecueCode || x.code || "");
-    // ✅ si pas de code, on ignore (PV basé sur ECUE.code)
     if (!subjectCode) return;
 
     out.push({
       id: d.id,
       studentId: x.studentId ?? x.etudiantId ?? null,
-      subjectId: x.subjectId ?? x.matiereId ?? null, // peut être ecue docId
-      subjectLabel: cleanStr(x.subjectLabel ?? x.ecueLabel ?? x.ueLabel ?? x.subjectName ?? ""),
+      subjectId: x.subjectId ?? x.matiereId ?? null,
+      subjectLabel: cleanStr(
+        x.subjectLabel ?? x.ecueLabel ?? x.ueLabel ?? x.subjectName ?? ""
+      ),
       subjectCode,
       value: pickNoteValue(x),
       moduleCode: cleanStr(x.moduleCode || ""),
@@ -815,11 +950,6 @@ async function safeQueryNotesForMatrix({
   return out;
 }
 
-/**
- * ✅ Lookup ECUE labels depuis collection "ecues"
- * - On ne s'en sert PAS pour déterminer les colonnes (colonnes = notes)
- * - On s'en sert seulement pour enrichir code->label si manquant
- */
 async function loadEcueLookupByCodes({ codes, classId, academicYear, semester }) {
   const want = Array.isArray(codes) ? codes.map(cleanStr).filter(Boolean) : [];
   const wantSet = new Set(want);
@@ -841,7 +971,6 @@ async function loadEcueLookupByCodes({ codes, classId, academicYear, semester })
 
     const label = cleanStr(x.label || x.name || x.title || x.ecueLabel || "");
 
-    // petits filtres "soft" (ne bloque pas tout, mais évite gros mismatch)
     const sAy = normalizeAcademicYear(x.academicYear);
     if (ay && sAy && sAy !== ay) return;
 
@@ -875,7 +1004,6 @@ async function loadEcueLookupByCodes({ codes, classId, academicYear, semester })
   return { codeToLabel, ecueByCode };
 }
 
-// ✅ fallback: lire les anciennes notes depuis note_sheets
 async function loadLegacySheetNotes({
   classId,
   academicYear,
@@ -893,15 +1021,12 @@ async function loadLegacySheetNotes({
     .limit(limit)
     .get();
 
-  // legacyValues[studentId][subjectCode] = value
   const legacyValues = {};
-  // legacyLabelByCode[code] = label
   const legacyLabelByCode = new Map();
 
   snap.forEach((doc) => {
     const sheet = doc.data() || {};
 
-    // ✅ note_sheets contient déjà subjectCode (tu l'as rendu obligatoire)
     const subjectCode = cleanStr(sheet.subjectCode || sheet.ecueCode || "");
     if (!subjectCode) return;
 
@@ -925,9 +1050,54 @@ async function loadLegacySheetNotes({
   return { legacyValues, legacyLabelByCode };
 }
 
-// ------------------------------------------------------------------
-// ✅ GET /class-reports/notes-matrix
-// ------------------------------------------------------------------
+/* ------------------------------------------------------------------ */
+/* ✅ GET /class-reports/blank-sheet-subjects                         */
+/* ------------------------------------------------------------------ */
+router.get("/blank-sheet-subjects", async (req, res) => {
+  try {
+    let { academicYear, classId, semester } = req.query;
+
+    classId = cleanStr(classId);
+    academicYear = normalizeAcademicYear(academicYear);
+    semester = normalizeSemester(semester);
+
+    if (!classId) return res.status(400).json({ error: "classId est requis." });
+    if (!academicYear) return res.status(400).json({ error: "academicYear est requis." });
+    if (!semester) return res.status(400).json({ error: "semester est requis (S1/S2)." });
+
+    const subjects = await safeQuerySubjectsForBlankSheet({
+      classId,
+      academicYear,
+      semester,
+    });
+
+    const ck = parseCompositeClassId(classId);
+
+    return res.json({
+      meta: {
+        academicYear,
+        classId,
+        semester,
+        cycle: ck?.cycle || null,
+        studyYear: ck?.studyYear || null,
+        filiere: ck?.filiere || null,
+        specialiteCode: ck?.specialiteCode || null,
+        optionCode: ck?.optionCode || null,
+      },
+      subjects,
+      stats: {
+        subjects: subjects.length,
+      },
+    });
+  } catch (err) {
+    console.error("GET /class-reports/blank-sheet-subjects error:", err);
+    return res.status(500).json({ error: err.message || "Erreur serveur" });
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* ✅ GET /class-reports/notes-matrix                                 */
+/* ------------------------------------------------------------------ */
 router.get("/notes-matrix", async (req, res) => {
   try {
     let { academicYear, classId, semester, exam, session } = req.query;
@@ -944,11 +1114,9 @@ router.get("/notes-matrix", async (req, res) => {
     if (!exam) return res.status(400).json({ error: "exam est requis (CC/SN/...)." });
     if (!session) return res.status(400).json({ error: "session est requis (Principale/Rattrapage/...)." });
 
-    // 1) students
     const students = await safeQueryStudents({ classId, academicYear });
     students.sort((a, b) => getFullName(a).localeCompare(getFullName(b)));
 
-    // 2) notes (source de vérité pour codes ECUE)
     const notes = await safeQueryNotesForMatrix({
       classId,
       academicYear,
@@ -957,7 +1125,6 @@ router.get("/notes-matrix", async (req, res) => {
       session,
     });
 
-    // 3) fallback legacy note_sheets (pour compléter si certaines valeurs manquent)
     const { legacyValues, legacyLabelByCode } = await loadLegacySheetNotes({
       classId,
       academicYear,
@@ -965,10 +1132,9 @@ router.get("/notes-matrix", async (req, res) => {
       exam,
     });
 
-    // 4) codes présents (notes + legacy)
     const codeSet = new Set();
-    const noteLabelByCode = new Map(); // label trouvé dans notes
-    const moduleByCode = new Map(); // moduleCode/moduleLabel si présents dans notes
+    const noteLabelByCode = new Map();
+    const moduleByCode = new Map();
 
     for (const n of notes) {
       const code = cleanStr(n.subjectCode);
@@ -993,7 +1159,6 @@ router.get("/notes-matrix", async (req, res) => {
       }
     }
 
-    // 5) lookup ECUE labels depuis collection ecues (si dispo)
     const codes = Array.from(codeSet).sort((a, b) => a.localeCompare(b));
     const { codeToLabel: ecueLabelByCode, ecueByCode } = await loadEcueLookupByCodes({
       codes,
@@ -1002,11 +1167,9 @@ router.get("/notes-matrix", async (req, res) => {
       semester,
     });
 
-    // 6) values matrix (on init pour tous les élèves)
     const values = {};
     for (const st of students) values[st.id] = {};
 
-    // remplir depuis notes
     for (const n of notes) {
       const sid = cleanStr(n.studentId);
       const code = cleanStr(n.subjectCode);
@@ -1016,7 +1179,6 @@ router.get("/notes-matrix", async (req, res) => {
       values[sid][code] = n.value;
     }
 
-    // compléter depuis legacy si vide
     for (const sid of Object.keys(legacyValues)) {
       if (!values[sid]) values[sid] = {};
       const row = legacyValues[sid] || {};
@@ -1027,9 +1189,6 @@ router.get("/notes-matrix", async (req, res) => {
       }
     }
 
-    // ------------------------------------------------------------
-    // ✅ Masquer les colonnes ECUE où AUCUN étudiant n'a une valeur
-    // ------------------------------------------------------------
     const hasAnyValueForCode = (code) => {
       const c = cleanStr(code);
       if (!c) return false;
@@ -1047,7 +1206,6 @@ router.get("/notes-matrix", async (req, res) => {
       if (hasAnyValueForCode(c)) keptCodes.add(c);
     }
 
-    // prune values
     for (const sid of Object.keys(values)) {
       const row = values[sid] || {};
       const pruned = {};
@@ -1059,19 +1217,16 @@ router.get("/notes-matrix", async (req, res) => {
 
     const finalCodes = codes.filter((c) => keptCodes.has(c));
 
-    // stats
     let notesCount = 0;
     Object.keys(values).forEach((sid) => {
       notesCount += Object.keys(values[sid] || {}).length;
     });
 
-    // meta cycle/studyYear (depuis classId composite si possible)
     const ck = parseCompositeClassId(classId);
     const pickedCycle = ck?.cycle ? cleanStr(ck.cycle) : null;
     const pickedStudyYear = ck?.studyYear ? Number(ck.studyYear) : null;
     const safeStudyYear = Number.isNaN(pickedStudyYear) ? null : pickedStudyYear;
 
-    // subjects (compat UI): ici ce sont des ECUE
     const subjects = finalCodes.map((code) => {
       const fromNote = noteLabelByCode.get(code) || "";
       const fromLegacy = legacyLabelByCode.get(code) || "";
@@ -1083,7 +1238,7 @@ router.get("/notes-matrix", async (req, res) => {
       const modMeta = moduleByCode.get(code);
 
       return {
-        id: ecueMeta?.id || null, // firestore id ecues si trouvé
+        id: ecueMeta?.id || null,
         code,
         label,
         moduleCode: cleanStr(ecueMeta?.moduleCode || modMeta?.moduleCode || "") || null,

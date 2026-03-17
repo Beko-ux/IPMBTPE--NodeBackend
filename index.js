@@ -26,6 +26,7 @@ const evaluationsRoutes = require("./routes/evaluations");
 const evaluationSessionsRoutes = require("./routes/evaluationSessions");
 const evaluationSessionItemsRoutes = require("./routes/evaluationSessionItems");
 const evaluationSessionAnonymatsRoutes = require("./routes/evaluationSessionAnonymats");
+const presencesExamensRoutes = require("./routes/presencesExamens");
 
 const app = express();
 const PORT = Number(process.env.PORT || 4000);
@@ -85,6 +86,8 @@ app.use("/evaluations", evaluationsRoutes);
 app.use("/evaluation-sessions", evaluationSessionsRoutes);
 app.use("/evaluation-session-items", evaluationSessionItemsRoutes);
 app.use("/evaluation-session-anonymats", evaluationSessionAnonymatsRoutes);
+
+app.use("/presences-examens", presencesExamensRoutes);
 
 /* ───────────────────────── 404 handler ───────────────────────── */
 app.use((req, res) => {
