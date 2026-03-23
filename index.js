@@ -27,6 +27,7 @@ const evaluationSessionsRoutes = require("./routes/evaluationSessions");
 const evaluationSessionItemsRoutes = require("./routes/evaluationSessionItems");
 const evaluationSessionAnonymatsRoutes = require("./routes/evaluationSessionAnonymats");
 const presencesExamensRoutes = require("./routes/presencesExamens");
+const classSubjectsRoutes = require("./routes/classSubjects");
 
 const app = express();
 const PORT = Number(process.env.PORT || 4000);
@@ -70,7 +71,10 @@ app.use("/scolarite", scolariteRoutes);
 app.use("/proces-verbal", procesVerbalRoutes);
 
 app.use("/classes", classesRoutes);
-app.use("/subjects", subjectsRouter);
+app.use("/subjects",  (req, res, next) => {
+  console.log("[DEBUG /subjects] query:", req.query);
+  next();
+}, subjectsRouter);
 app.use("/class-reports", classReportsRoutes);
 
 app.use("/presences", presencesRoutes);
@@ -88,6 +92,7 @@ app.use("/evaluation-session-items", evaluationSessionItemsRoutes);
 app.use("/evaluation-session-anonymats", evaluationSessionAnonymatsRoutes);
 
 app.use("/presences-examens", presencesExamensRoutes);
+app.use("/class-subjects", classSubjectsRoutes);
 
 /* ───────────────────────── 404 handler ───────────────────────── */
 app.use((req, res) => {

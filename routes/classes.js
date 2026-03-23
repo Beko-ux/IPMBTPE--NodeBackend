@@ -1,340 +1,172 @@
-// // routes/classes.js
-// const express = require("express");
-// const router = express.Router();
-// const { db } = require("../src/firebase");
-
-// /**
-//  * GET /classes?year=2025-2026
-//  * Retour: [ { id, key, title, displayName, filiere, specialiteCode, optionCode, cycle, studyYear, academicYear, students: [...] } ]
-//  *
-//  * ✅ Version robuste:
-//  * - essaie orderBy(createdAt) (plus "récent d'abord")
-//  * - si Firestore demande un index -> fallback sans orderBy + tri côté Node
-//  *
-//  * ✅ IMPORTANT (fix représentants):
-//  * - on inclut classRole / schoolRole / contact dans students[]
-//  *   car ClassesPage filtre reps sur cls.students[].classRole
-//  */
-// router.get("/", async (req, res) => {
-//   try {
-//     const year = (req.query.year || "").toString().trim();
-//     if (!year) return res.json([]);
-
-//     const studentsCol = db.collection("students");
-
-//     // 1) On tente la requête "idéale"
-//     let snap;
-//     try {
-//       snap = await studentsCol
-//         .where("academicYear", "==", year)
-//         .orderBy("createdAt", "desc") // ⚠️ peut nécessiter index composite
-//         .limit(5000)
-//         .get();
-//     } catch (err) {
-//       // 2) Fallback si index manquant / Firestore refuse l'ordre
-//       console.warn(
-//         "[GET /classes] Fallback sans orderBy(createdAt). Cause probable: index composite manquant.",
-//         err?.message || err
-//       );
-
-//       snap = await studentsCol.where("academicYear", "==", year).limit(5000).get();
-//     }
-
-//     const students = [];
-
-//     snap.forEach((doc) => {
-//       const s = doc.data() || {};
-
-//       const ln = (s.lastName || "").toString().trim().toUpperCase();
-//       const fn = (s.firstName || "").toString().trim();
-//       const fullName =
-//         `${ln} ${fn}`.trim() || (s.fullName || "").toString().trim();
-
-//       students.push({
-//         id: doc.id,
-//         matricule: (s.matricule || "").toString().trim(),
-//         fullName,
-
-//         lastName: (s.lastName || "").toString().trim(),
-//         firstName: (s.firstName || "").toString().trim(),
-
-//         academicYear: (s.academicYear || "").toString().trim(),
-
-//         filiere: (s.filiere || "").toString().trim(),
-//         specialite: (s.specialite || "").toString().trim(),
-//         specialiteCode: (s.specialiteCode || "").toString().trim(),
-//         option: (s.option || "").toString().trim(),
-//         optionCode: (s.optionCode || "").toString().trim(),
-//         cycle: (s.cycle || "").toString().trim(),
-//         studyYear: s.studyYear ?? "",
-
-//         // ✅ champs nécessaires à ClassesPage (représentants / badges)
-//         classRole: (s.classRole || "Aucune").toString().trim() || "Aucune",
-//         schoolRole: (s.schoolRole || "Aucune").toString().trim() || "Aucune",
-//         contact: (s.contact || "").toString().trim(),
-
-//         // on garde createdAt pour trier si besoin
-//         createdAt: s.createdAt || null,
-//       });
-//     });
-
-//     // ✅ Tri côté Node (utile en fallback)
-//     // - d'abord createdAt si présent, sinon par fullName/matricule
-//     students.sort((a, b) => {
-//       const ta = a.createdAt?.toMillis ? a.createdAt.toMillis() : 0;
-//       const tb = b.createdAt?.toMillis ? b.createdAt.toMillis() : 0;
-//       if (tb !== ta) return tb - ta;
-
-//       const na = (a.fullName || "").toUpperCase();
-//       const nb = (b.fullName || "").toUpperCase();
-//       if (na !== nb) return na.localeCompare(nb);
-
-//       const ma = (a.matricule || "").toUpperCase();
-//       const mb = (b.matricule || "").toUpperCase();
-//       return ma.localeCompare(mb);
-//     });
-
-//     // ✅ regrouper en classes
-//     const map = new Map();
-
-//     for (const s of students) {
-//       const key = [
-//         s.academicYear || "",
-//         s.filiere || "",
-//         s.specialiteCode || "",
-//         s.optionCode || "",
-//         s.cycle || "",
-//         s.studyYear != null ? String(s.studyYear).trim() : "",
-//       ].join("|");
-
-//       if (!map.has(key)) {
-//         const refKey = s.optionCode || s.specialiteCode || "";
-//         const level =
-//           s.cycle && s.studyYear !== "" && s.studyYear != null
-//             ? `${s.cycle}${String(s.studyYear)}`
-//             : "";
-
-//         const displayName = (s.option || s.specialite || refKey || "")
-//           .toString()
-//           .trim();
-
-//         map.set(key, {
-//           id: key,
-//           key,
-
-//           academicYear: s.academicYear || "",
-//           filiere: s.filiere || "",
-
-//           specialite: s.specialite || "",
-//           specialiteCode: s.specialiteCode || "",
-
-//           option: s.option || "",
-//           optionCode: s.optionCode || "",
-
-//           cycle: s.cycle || "",
-//           studyYear: s.studyYear ?? "",
-
-//           level,
-//           displayName,
-//           title: displayName
-//             ? `${displayName}${level ? ` - ${level}` : ""}`
-//             : key,
-
-//           students: [],
-//         });
-//       }
-
-//       map.get(key).students.push({
-//         id: s.id,
-//         matricule: s.matricule || "",
-//         fullName: s.fullName || "",
-//         lastName: s.lastName || "",
-//         firstName: s.firstName || "",
-
-//         // ✅ champs nécessaires à ClassesPage (représentants / badges)
-//         classRole: s.classRole || "Aucune",
-//         schoolRole: s.schoolRole || "Aucune",
-//         contact: s.contact || "",
-//       });
-//     }
-
-//     const out = Array.from(map.values());
-
-//     // ✅ trier élèves dans chaque classe
-//     out.forEach((c) => {
-//       c.students.sort((a, b) => {
-//         const na = (a.fullName || "").toUpperCase();
-//         const nb = (b.fullName || "").toUpperCase();
-//         if (na !== nb) return na.localeCompare(nb);
-
-//         const ma = (a.matricule || "").toUpperCase();
-//         const mb = (b.matricule || "").toUpperCase();
-//         return ma.localeCompare(mb);
-//       });
-//     });
-
-//     // ✅ trier classes
-//     out.sort((a, b) => String(a.title).localeCompare(String(b.title)));
-
-//     return res.json(out);
-//   } catch (err) {
-//     console.error("Erreur GET /classes", err);
-//     return res.status(500).json({ error: err.message || "Erreur serveur" });
-//   }
-// });
-
-// module.exports = router;
-
-
-
-
-
-
-
-
-
 // routes/classes.js
+// ✅ Version robuste : construit les classes depuis les étudiants (pas la collection "classes")
+//    + enrichit avec class_subjects si disponible
+//    Compatible avec MatieresPage (classId = format __)
+
 const express = require("express");
 const router = express.Router();
 const { db } = require("../src/firebase");
 
+function cleanStr(x) {
+  return (x ?? "").toString().trim();
+}
+function normalizeAcademicYear(y) {
+  const s = cleanStr(y);
+  if (!s) return "";
+  return s.replace(/[–—]/g, "-").replace(/\s*\/\s*/g, "-").replace(/\s*-\s*/g, "-");
+}
+
 /**
- * GET /classes?year=2025-2026
- * Retour: [ { id, key, title, displayName, filiere, specialiteCode, optionCode, cycle, studyYear, academicYear, students:[...] } ]
- *
- * ✅ Optimisée (sans cache) :
- * - 1 seule requête Firestore (where academicYear)
- * - pas de orderBy(createdAt) => pas d'index composite
- * - tri côté Node (stable) : fullName puis matricule
- * - champs reps inclus: classRole / schoolRole / contact
- *
- * ✅ Mesure latence Firestore (sans warnings) :
- * - label unique par requête (Date.now + random)
+ * ID stable d'une classe : format __ (compatibilité class_subjects)
+ * Filières de gestion__CGE____BTS__1
  */
+function buildClassDocId({ filiere, specialiteCode, optionCode, cycle, studyYear }) {
+  return [
+    cleanStr(filiere),
+    cleanStr(specialiteCode),
+    cleanStr(optionCode || ""),
+    cleanStr(cycle),
+    cleanStr(studyYear ?? ""),
+  ].join("__").replace(/[\/\\]/g, "_");
+}
+
+/**
+ * ID composite (format | — compatibilité pages existantes)
+ * 2025-2026|Filières de gestion|CGE||BTS|1
+ */
+function buildCompositeId({ academicYear, filiere, specialiteCode, optionCode, cycle, studyYear }) {
+  return [
+    cleanStr(academicYear),
+    cleanStr(filiere),
+    cleanStr(specialiteCode),
+    cleanStr(optionCode || ""),
+    cleanStr(cycle),
+    cleanStr(studyYear ?? ""),
+  ].join("|");
+}
+
+function buildClassTitle({ displayName, optionCode, specialiteCode, cycle, studyYear }) {
+  const code = cleanStr(optionCode || specialiteCode || "");
+  const dn = cleanStr(displayName || "");
+  const level = cycle && studyYear != null ? `${cleanStr(cycle)}${cleanStr(studyYear)}` : "";
+  if (dn) return `${dn}${level ? ` - ${level}` : ""}`;
+  if (code) return `${code}${level ? ` - ${level}` : ""}`;
+  return level || "Classe";
+}
+
+function buildClassAbbrev({ optionCode, specialiteCode, cycle, studyYear }) {
+  const code = cleanStr(optionCode || specialiteCode || "");
+  const level = cycle && studyYear != null ? `${cleanStr(cycle)}${cleanStr(studyYear)}` : "";
+  if (code && level) return `${code} - ${level}`;
+  if (code) return code;
+  return level || "—";
+}
+
+/* ─────────────────────────────────────────────
+   GET /classes?year=2025-2026
+   Construit les classes depuis les étudiants.
+   id retourné = format __ pour compatibilité class_subjects.
+   compositeId retourné = format | pour compat pages existantes.
+───────────────────────────────────────────── */
 router.get("/", async (req, res) => {
-  const year = (req.query.year || "").toString().trim();
+  const year = normalizeAcademicYear(req.query.year || "");
   if (!year) return res.json([]);
 
-  // ✅ label unique pour éviter: "Label already exists for console.time()"
-  const label = `[GET /classes] firestore ${Date.now()}_${Math.random()
-    .toString(16)
-    .slice(2)}`;
-
+  const label = `[GET /classes] firestore ${Date.now()}_${Math.random().toString(16).slice(2)}`;
   try {
     console.time(label);
-
     const snap = await db
       .collection("students")
       .where("academicYear", "==", year)
       .limit(5000)
       .get();
-
     console.timeEnd(label);
 
     const students = [];
-
     snap.forEach((doc) => {
       const s = doc.data() || {};
-
-      const ln = (s.lastName || "").toString().trim().toUpperCase();
-      const fn = (s.firstName || "").toString().trim();
-      const fullName =
-        `${ln} ${fn}`.trim() || (s.fullName || "").toString().trim();
-
+      const ln = cleanStr(s.lastName || "").toUpperCase();
+      const fn = cleanStr(s.firstName || "");
+      const fullName = `${ln} ${fn}`.trim() || cleanStr(s.fullName || "");
       students.push({
         id: doc.id,
-        matricule: (s.matricule || "").toString().trim(),
+        matricule: cleanStr(s.matricule || ""),
         fullName,
-
-        lastName: (s.lastName || "").toString().trim(),
-        firstName: (s.firstName || "").toString().trim(),
-
-        academicYear: (s.academicYear || "").toString().trim(),
-
-        filiere: (s.filiere || "").toString().trim(),
-        specialite: (s.specialite || "").toString().trim(),
-        specialiteCode: (s.specialiteCode || "").toString().trim(),
-        option: (s.option || "").toString().trim(),
-        optionCode: (s.optionCode || "").toString().trim(),
-        cycle: (s.cycle || "").toString().trim(),
+        lastName: cleanStr(s.lastName || ""),
+        firstName: cleanStr(s.firstName || ""),
+        academicYear: cleanStr(s.academicYear || ""),
+        filiere: cleanStr(s.filiere || ""),
+        specialite: cleanStr(s.specialite || ""),
+        specialiteCode: cleanStr(s.specialiteCode || ""),
+        option: cleanStr(s.option || ""),
+        optionCode: cleanStr(s.optionCode || ""),
+        cycle: cleanStr(s.cycle || ""),
         studyYear: s.studyYear ?? "",
-
-        // ✅ champs nécessaires à ClassesPage (représentants / badges)
-        classRole: (s.classRole || "Aucune").toString().trim() || "Aucune",
-        schoolRole: (s.schoolRole || "Aucune").toString().trim() || "Aucune",
-        contact: (s.contact || "").toString().trim(),
+        classRole: cleanStr(s.classRole || "Aucune") || "Aucune",
+        schoolRole: cleanStr(s.schoolRole || "Aucune") || "Aucune",
+        contact: cleanStr(s.contact || ""),
       });
     });
 
-    // ✅ Tri stable côté Node
+    // Tri stable
     students.sort((a, b) => {
       const na = (a.fullName || "").toUpperCase();
       const nb = (b.fullName || "").toUpperCase();
       if (na !== nb) return na.localeCompare(nb);
-
-      const ma = (a.matricule || "").toUpperCase();
-      const mb = (b.matricule || "").toUpperCase();
-      return ma.localeCompare(mb);
+      return (a.matricule || "").localeCompare(b.matricule || "");
     });
 
-    // ✅ Regrouper en classes
+    // Regrouper en classes
     const map = new Map();
-
     for (const s of students) {
-      const key = [
-        s.academicYear || "",
-        s.filiere || "",
-        s.specialiteCode || "",
-        s.optionCode || "",
-        s.cycle || "",
-        s.studyYear != null ? String(s.studyYear).trim() : "",
-      ].join("|");
-
-      if (!map.has(key)) {
+      // Clé = format __ (compatibilité class_subjects)
+      const stableId = buildClassDocId({
+        filiere: s.filiere,
+        specialiteCode: s.specialiteCode,
+        optionCode: s.optionCode,
+        cycle: s.cycle,
+        studyYear: s.studyYear,
+      });
+      if (!map.has(stableId)) {
         const refKey = s.optionCode || s.specialiteCode || "";
         const level =
           s.cycle && s.studyYear !== "" && s.studyYear != null
             ? `${s.cycle}${String(s.studyYear)}`
             : "";
-
-        const displayName = (s.option || s.specialite || refKey || "")
-          .toString()
-          .trim();
-
-        map.set(key, {
-          id: key,
-          key,
-
-          academicYear: s.academicYear || "",
+        const displayName = (s.option || s.specialite || refKey || "").toString().trim();
+        map.set(stableId, {
+          // ✅ id = format __ (stable, compatible class_subjects)
+          id: stableId,
+          // ✅ compositeId = format | (compat pages existantes)
+          compositeId: buildCompositeId({
+            academicYear: year,
+            filiere: s.filiere,
+            specialiteCode: s.specialiteCode,
+            optionCode: s.optionCode,
+            cycle: s.cycle,
+            studyYear: s.studyYear,
+          }),
+          academicYear: year,
           filiere: s.filiere || "",
-
           specialite: s.specialite || "",
           specialiteCode: s.specialiteCode || "",
-
           option: s.option || "",
           optionCode: s.optionCode || "",
-
           cycle: s.cycle || "",
           studyYear: s.studyYear ?? "",
-
           level,
           displayName,
-          title: displayName
-            ? `${displayName}${level ? ` - ${level}` : ""}`
-            : key,
-
+          title: buildClassTitle({ displayName, optionCode: refKey, cycle: s.cycle, studyYear: s.studyYear }),
+          abbrev: buildClassAbbrev({ optionCode: refKey, specialiteCode: s.specialiteCode, cycle: s.cycle, studyYear: s.studyYear }),
           students: [],
         });
       }
-
-      map.get(key).students.push({
+      map.get(stableId).students.push({
         id: s.id,
         matricule: s.matricule || "",
         fullName: s.fullName || "",
         lastName: s.lastName || "",
         firstName: s.firstName || "",
-
-        // ✅ champs nécessaires à ClassesPage (représentants / badges)
         classRole: s.classRole || "Aucune",
         schoolRole: s.schoolRole || "Aucune",
         contact: s.contact || "",
@@ -343,30 +175,42 @@ router.get("/", async (req, res) => {
 
     const out = Array.from(map.values());
 
-    // ✅ Trier élèves dans chaque classe
+    // Trier étudiants dans chaque classe
     out.forEach((c) => {
       c.students.sort((a, b) => {
         const na = (a.fullName || "").toUpperCase();
         const nb = (b.fullName || "").toUpperCase();
         if (na !== nb) return na.localeCompare(nb);
-
-        const ma = (a.matricule || "").toUpperCase();
-        const mb = (b.matricule || "").toUpperCase();
-        return ma.localeCompare(mb);
+        return (a.matricule || "").localeCompare(b.matricule || "");
       });
     });
 
-    // ✅ Trier classes
+    // Trier classes par titre
     out.sort((a, b) => String(a.title).localeCompare(String(b.title)));
+
+    // Ajouter effectif (nb réel d'étudiants dans la classe)
+    out.forEach((c) => { c.effectif = c.students.length; });
 
     return res.json(out);
   } catch (err) {
-    // si erreur avant timeEnd, on ferme proprement le timer
-    try {
-      console.timeEnd(label);
-    } catch (_) {}
-
+    try { console.timeEnd(label); } catch (_) {}
     console.error("Erreur GET /classes", err);
+    return res.status(500).json({ error: err.message || "Erreur serveur" });
+  }
+});
+
+/* ─────────────────────────────────────────────
+   GET /classes/:id
+───────────────────────────────────────────── */
+router.get("/:id", async (req, res) => {
+  try {
+    const classId = cleanStr(req.params.id);
+    if (!classId) return res.status(400).json({ error: "id requis" });
+    const snap = await db.collection("classes").doc(classId).get();
+    if (!snap.exists) return res.status(404).json({ error: "Classe introuvable" });
+    return res.json({ id: snap.id, ...snap.data() });
+  } catch (err) {
+    console.error("GET /classes/:id error:", err);
     return res.status(500).json({ error: err.message || "Erreur serveur" });
   }
 });

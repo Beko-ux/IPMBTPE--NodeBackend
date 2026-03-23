@@ -1,7 +1,7 @@
-
 // routes/subjects.js
 // ✅ Patch complet Firestore : normalize + POST + PUT (compat legacy incluse)
 // ✅ + Ajout : classKey (composite) pour requêtes rapides par classe
+// ✅ + FIX : alias "code" dans normalizeSubject + baseLabel/labelS1/labelS2 préservés
 
 const express = require("express");
 const router = express.Router();
@@ -71,7 +71,7 @@ function pickFirst(obj, keys) {
 }
 
 /**
- * ✅ classKey canonique (même format que classes.js)
+ * classKey canonique (même format que classes.js)
  * academicYear|filiere|specialiteCode|optionCode|cycle|studyYear
  */
 function buildClassKey({ academicYear, filiere, specialiteCode, optionCode, cycle, studyYear }) {
@@ -92,12 +92,12 @@ function normalizeSubject(docSnap) {
   const label = cleanStr(d.label || d.ueLabel || d.name || d.ecTitle || "");
   const academicYear = cleanStr(d.academicYear) ? normalizeAcademicYear(d.academicYear) : null;
 
-  // semesterMode est ce que ton MatieresPage utilise, mais on garde aussi "semester" legacy
   const semesterMode = normalizeSemester(d.semesterMode || d.semester || "S1");
 
+  // ✅ FIX : on lit "code" en priorité (champ unifié), puis les variantes legacy
+  // On ne fallback plus sur docSnap.id pour éviter de polluer le champ code
   const subjectCode =
-    normalizeCode(pickFirst(d, ["subjectCode", "ecueCode", "code", "subject_code", "ecue_code"])) ||
-    normalizeCode(docSnap.id);
+    normalizeCode(pickFirst(d, ["code", "subjectCode", "ecueCode", "subject_code", "ecue_code"])) || "";
 
   const filiere = d.filiere ?? null;
   const specialiteCode = d.specialiteCode ?? null;
@@ -114,6 +114,8 @@ function normalizeSubject(docSnap) {
     // canonique
     label,
     subjectCode,
+    // ✅ FIX : "code" = alias de "subjectCode" — le frontend lit toujours s.code
+    code: subjectCode || null,
     academicYear,
     semesterMode,
     filiere,
@@ -130,8 +132,15 @@ function normalizeSubject(docSnap) {
     ueLabel: d.ueLabel ?? null,
     name: d.name ?? null,
     ecTitle: d.ecTitle ?? null,
+
+    // ✅ FIX : parts ECUE préservées pour que le frontend puisse reconstruire le label
+    baseLabel: d.baseLabel ?? null,
+    labelS1: d.labelS1 ?? null,
+    labelS2: d.labelS2 ?? null,
+
     coefficient: d.coefficient ?? 1,
-    credits: d.credits ?? 0,
+    // ✅ FIX : credits null si absent (pas 0 par défaut)
+    credits: d.credits != null ? d.credits : null,
     specialite: d.specialite ?? null,
     option: d.option ?? null,
     isOptional: !!d.isOptional,
@@ -152,7 +161,8 @@ function buildSubjectDocFromPayload(p, { mode = "create" } = {}) {
 
   const label = cleanStr(payload.label || payload.ueLabel || payload.name || payload.ecTitle);
 
-  const subjectCodeRaw = pickFirst(payload, ["subjectCode", "ecueCode", "code"]);
+  // ✅ FIX : "code" en priorité (champ envoyé par le frontend), puis variantes legacy
+  const subjectCodeRaw = pickFirst(payload, ["code", "subjectCode", "ecueCode"]);
   const subjectCode = normalizeCode(subjectCodeRaw);
 
   const academicYear = cleanStr(payload.academicYear)
@@ -183,9 +193,24 @@ function buildSubjectDocFromPayload(p, { mode = "create" } = {}) {
   const ueLabel = cleanStr(payload.ueLabel || payload.name || payload.label);
   const ecTitle = payload.ecTitle !== undefined ? cleanStr(payload.ecTitle) || null : undefined;
 
+  // ✅ FIX : parts ECUE préservées
+  const baseLabel =
+    payload.baseLabel !== undefined ? cleanStr(payload.baseLabel) || null : undefined;
+  const labelS1 =
+    payload.labelS1 !== undefined ? cleanStr(payload.labelS1) || null : undefined;
+  const labelS2 =
+    payload.labelS2 !== undefined ? cleanStr(payload.labelS2) || null : undefined;
+
   const coefficient =
     payload.coefficient !== undefined ? toNumberOrDefault(payload.coefficient, 1) : undefined;
-  const credits = payload.credits !== undefined ? toNumberOrDefault(payload.credits, 0) : undefined;
+
+  // ✅ FIX : credits → null si vide/absent, pas 0
+  const credits =
+    payload.credits !== undefined
+      ? payload.credits === null || cleanStr(String(payload.credits)) === ""
+        ? null
+        : toNumberOrDefault(payload.credits, null)
+      : undefined;
 
   const specialite = payload.specialite !== undefined ? payload.specialite || null : undefined;
   const option = payload.option !== undefined ? payload.option || null : undefined;
@@ -198,7 +223,7 @@ function buildSubjectDocFromPayload(p, { mode = "create" } = {}) {
   const archivedAt =
     payload.isArchived !== undefined ? (!!payload.isArchived ? new Date() : null) : undefined;
 
-  // ✅ classKey : priorité si payload.classKey existe, sinon on le reconstruit
+  // classKey : priorité si payload.classKey existe, sinon on le reconstruit
   const classKey =
     payload.classKey !== undefined && cleanStr(payload.classKey)
       ? cleanStr(payload.classKey)
@@ -214,6 +239,8 @@ function buildSubjectDocFromPayload(p, { mode = "create" } = {}) {
   const doc = {
     // canonique
     label: label || undefined,
+    // ✅ FIX : stocke sous "code" ET "subjectCode" pour compat totale
+    code: subjectCode || null,
     subjectCode: subjectCode || undefined,
     academicYear,
     semesterMode,
@@ -229,6 +256,11 @@ function buildSubjectDocFromPayload(p, { mode = "create" } = {}) {
     // modules
     moduleCode,
     moduleLabel,
+
+    // ✅ FIX : parts ECUE
+    baseLabel,
+    labelS1,
+    labelS2,
 
     // legacy conservé
     name: ueLabel || (label || undefined),
@@ -295,7 +327,10 @@ router.put("/:id", async (req, res) => {
     if (!snap.exists) return res.status(404).json({ error: "Matière introuvable." });
 
     const providedLabelField =
-      p.label !== undefined || p.ueLabel !== undefined || p.name !== undefined || p.ecTitle !== undefined;
+      p.label !== undefined ||
+      p.ueLabel !== undefined ||
+      p.name !== undefined ||
+      p.ecTitle !== undefined;
 
     if (providedLabelField) {
       const label = cleanStr(p.label || p.ueLabel || p.name || p.ecTitle);
@@ -324,7 +359,10 @@ router.delete("/:id", async (req, res) => {
     const snap = await ref.get();
     if (!snap.exists) return res.status(404).json({ error: "Matière introuvable." });
 
-    await ref.set({ isArchived: true, archivedAt: new Date(), updatedAt: new Date() }, { merge: true });
+    await ref.set(
+      { isArchived: true, archivedAt: new Date(), updatedAt: new Date() },
+      { merge: true }
+    );
     return res.json({ ok: true, softDeleted: true });
   } catch (err) {
     console.error(err);
@@ -343,7 +381,10 @@ router.post("/:id/restore", async (req, res) => {
     const snap = await ref.get();
     if (!snap.exists) return res.status(404).json({ error: "Matière introuvable." });
 
-    await ref.set({ isArchived: false, archivedAt: null, updatedAt: new Date() }, { merge: true });
+    await ref.set(
+      { isArchived: false, archivedAt: null, updatedAt: new Date() },
+      { merge: true }
+    );
 
     const after = await ref.get();
     return res.json(normalizeSubject(after));
@@ -502,7 +543,7 @@ router.get("/labels", async (req, res) => {
 });
 
 /* ────────────────────────────────────────────────────────────── */
-/* CATALOGUE (inchangé)                                            */
+/* CATALOGUE                                                       */
 /* ────────────────────────────────────────────────────────────── */
 
 // GET /subjects/catalog
@@ -510,7 +551,11 @@ router.get("/catalog", async (req, res) => {
   try {
     const { studyYear, cycle } = req.query;
 
-    const snap = await db.collection("subjects_catalog").orderBy("updatedAt", "desc").limit(5000).get();
+    const snap = await db
+      .collection("subjects_catalog")
+      .orderBy("updatedAt", "desc")
+      .limit(5000)
+      .get();
 
     let out = [];
     snap.forEach((d) => {
@@ -562,7 +607,11 @@ router.post("/catalog/bulk", async (req, res) => {
       const docId = `${normalizeKey(label)}__${y}__${normalizeKey(cyc || "ANY")}`;
       const ref = db.collection("subjects_catalog").doc(docId);
 
-      batch.set(ref, { label, code, studyYear: y, cycle: cyc, updatedAt: new Date(), createdAt: new Date() }, { merge: true });
+      batch.set(
+        ref,
+        { label, code, studyYear: y, cycle: cyc, updatedAt: new Date(), createdAt: new Date() },
+        { merge: true }
+      );
       count++;
     }
 

@@ -30,6 +30,93 @@ function pickEntryValue(entry, mode) {
   return v === null || v === undefined ? null : v;
 }
 
+/**
+ * Parse le classId composite: "academicYear|filiere|specialiteCode|optionCode|cycle|studyYear"
+ * Retourne les champs nécessaires pour requêter students
+ */
+function parseClassId(classId) {
+  const raw = cleanStr(classId);
+  if (!raw) return null;
+
+  // Format: "academicYear|filiere|specialiteCode|optionCode|cycle|studyYear"
+  const parts = raw.split("|");
+  if (parts.length < 6) return null;
+
+  const [academicYear, filiere, specialiteCode, optionCode, cycle, studyYear] = parts.map(cleanStr);
+
+  // refKey / spec = optionCode si présent, sinon specialiteCode
+  const spec = optionCode || specialiteCode;
+
+  if (!filiere || !spec || !cycle) return null;
+
+  return {
+    academicYear: normalizeAcademicYear(academicYear),
+    filiere,
+    specialiteCode,
+    optionCode: optionCode || null,
+    cycle,
+    studyYear: studyYear !== "" ? Number(studyYear) : null,
+    spec, // clé de matching: optionCode || specialiteCode
+  };
+}
+
+/**
+ * Charge les étudiants depuis la collection students
+ * en filtrant par academicYear, filiere, cycle, studyYear, et spec (refKey/optionCode/specialiteCode)
+ */
+async function loadStudentsForClass(parsed) {
+  const { academicYear, filiere, cycle, studyYear, spec } = parsed;
+
+  let q = db
+    .collection("students")
+    .where("academicYear", "==", academicYear)
+    .where("filiere", "==", filiere)
+    .where("cycle", "==", cycle);
+
+  if (studyYear !== null && Number.isFinite(studyYear)) {
+    q = q.where("studyYear", "==", studyYear);
+  }
+
+  const snap = await q.limit(5000).get();
+
+  const students = [];
+  snap.forEach((doc) => {
+    const s = doc.data() || {};
+
+    // Filtrer par spec (refKey OU optionCode OU specialiteCode)
+    const refKey = cleanStr(s.refKey);
+    const optionCode = cleanStr(s.optionCode);
+    const specialiteCode = cleanStr(s.specialiteCode);
+
+    const okSpec =
+      refKey === spec || optionCode === spec || specialiteCode === spec;
+
+    if (!okSpec) return;
+
+    const ln = cleanStr(s.lastName).toUpperCase();
+    const fn = cleanStr(s.firstName);
+    const fullName = `${ln} ${fn}`.trim() || cleanStr(s.fullName);
+
+    students.push({
+      id: doc.id,
+      matricule: cleanStr(s.matricule),
+      fullName,
+      lastName: cleanStr(s.lastName),
+      firstName: cleanStr(s.firstName),
+    });
+  });
+
+  // Tri alphabétique
+  students.sort((a, b) => {
+    const na = (a.fullName || "").toUpperCase();
+    const nb = (b.fullName || "").toUpperCase();
+    if (na !== nb) return na.localeCompare(nb);
+    return (a.matricule || "").localeCompare(b.matricule || "");
+  });
+
+  return students;
+}
+
 /* ------------------ anonymat helpers ------------------ */
 async function loadAnonMapByExamId(examId) {
   const id = cleanStr(examId);
@@ -91,11 +178,24 @@ router.get("/sheet", async (req, res) => {
       return res.status(400).json({ error: "Champs requis manquants." });
     }
 
-    // 1) charger classe + étudiants
-    const clsSnap = await db.collection("classes").doc(classId).get();
-    if (!clsSnap.exists) return res.status(404).json({ error: "Classe introuvable." });
-    const cls = clsSnap.data() || {};
-    const students = Array.isArray(cls.students) ? cls.students : [];
+    // 1) Parser le classId pour extraire les filtres
+    const parsed = parseClassId(classId);
+    if (!parsed) {
+      return res.status(400).json({
+        error: "classId invalide. Format attendu: academicYear|filiere|specialiteCode|optionCode|cycle|studyYear",
+        classId,
+      });
+    }
+
+    // 2) Charger les étudiants depuis students collection
+    const students = await loadStudentsForClass(parsed);
+
+    if (students.length === 0) {
+      return res.status(404).json({
+        error: "Aucun étudiant trouvé pour cette classe.",
+        details: { classId, parsed },
+      });
+    }
 
     // index étudiants
     const byId = new Map();
@@ -107,7 +207,7 @@ router.get("/sheet", async (req, res) => {
       if (m) byMatricule.set(m, sid);
     });
 
-    // 2) sheetId (doit matcher notes.js)
+    // 3) sheetId (doit matcher notes.js)
     const safePart = (v) =>
       String(v || "")
         .trim()
@@ -128,7 +228,7 @@ router.get("/sheet", async (req, res) => {
     const sheet = sheetSnap.exists ? sheetSnap.data() || {} : null;
     const entries = sheet?.entries || {};
 
-    // 3) anonymat ?
+    // 4) anonymat ?
     let anonToStudent = new Map();
     let studentToAnon = new Map();
     const isAnonymous = !!examId;
@@ -146,11 +246,10 @@ router.get("/sheet", async (req, res) => {
       }
     }
 
-    // detect composedIds (toujours des studentId)
+    // 5) Détecter les composedIds (toujours des studentId)
     const composedIds = new Set();
 
     if (isAnonymous) {
-      // entries key = anonCode
       Object.keys(entries).forEach((anonCodeRaw) => {
         const anonCode = cleanStr(anonCodeRaw);
         const entry = entries[anonCodeRaw] || entries[anonCode] || null;
@@ -164,7 +263,6 @@ router.get("/sheet", async (req, res) => {
         composedIds.add(sid);
       });
     } else {
-      // entries key = studentId OR matricule
       Object.keys(entries).forEach((kRaw) => {
         const k = cleanStr(kRaw);
         const entry = entries[kRaw] || entries[k] || null;
@@ -206,7 +304,7 @@ router.get("/sheet", async (req, res) => {
       else notComposed.push(row);
     }
 
-    // tri
+    // Tri
     const sortFn = (a, b) => {
       const A = (a.fullName || "").toUpperCase();
       const B = (b.fullName || "").toUpperCase();
@@ -217,11 +315,20 @@ router.get("/sheet", async (req, res) => {
     composed.sort(sortFn);
     notComposed.sort(sortFn);
 
+    // Titre de la classe
+    const classTitle = [
+      parsed.spec,
+      parsed.cycle,
+      parsed.studyYear ? `Année ${parsed.studyYear}` : "",
+    ]
+      .filter(Boolean)
+      .join(" - ");
+
     return res.json({
       meta: {
         academicYear,
         classId,
-        classTitle: cleanStr(cls.title || cls.abbrev || cls.displayName || classId),
+        classTitle,
         semester,
         examType,
         sessionName,
@@ -232,6 +339,7 @@ router.get("/sheet", async (req, res) => {
         examId: examId || null,
         isAnonymous,
         sheetId,
+        totalStudents: students.length,
       },
       composed,
       notComposed,
