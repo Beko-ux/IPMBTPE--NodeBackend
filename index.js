@@ -3,6 +3,7 @@ require("dotenv").config();
 
 const express = require("express");
 const cors = require("cors");
+const cron = require("node-cron");
 
 // Routes
 const documentsRoutes = require("./routes/documents");
@@ -28,6 +29,17 @@ const evaluationSessionItemsRoutes = require("./routes/evaluationSessionItems");
 const evaluationSessionAnonymatsRoutes = require("./routes/evaluationSessionAnonymats");
 const presencesExamensRoutes = require("./routes/presencesExamens");
 const classSubjectsRoutes = require("./routes/classSubjects");
+const materielRoutes = require("./routes/materiel");
+
+// Export Google Sheets
+const exportRoutes = require("./routes/export");
+const {
+  exportStudentsToSheet,
+  exportSubjectsToSheet,
+  exportClassSubjectsToSheet,
+  exportNotesToSheet,
+  exportMatrixToSheet,
+} = require("./services/exportSheets");
 
 const app = express();
 const PORT = Number(process.env.PORT || 4000);
@@ -93,6 +105,43 @@ app.use("/evaluation-session-anonymats", evaluationSessionAnonymatsRoutes);
 
 app.use("/presences-examens", presencesExamensRoutes);
 app.use("/class-subjects", classSubjectsRoutes);
+app.use("/materiel", materielRoutes);
+
+// ✅ EXPORT VERS GOOGLE SHEETS
+app.use("/export", exportRoutes);
+
+/* ───────────────────────── CRON SYNCHRONISATION ───────────────────────── */
+if (process.env.ENABLE_SYNC === "true" && process.env.MAIN_SHEET_ID) {
+  const mainSheetId = process.env.MAIN_SHEET_ID;
+
+  // Planification : tous les jours à 2h du matin
+  cron.schedule("0 2 * * *", async () => {
+    console.log("🔄 [CRON] Début synchronisation Firestore → Google Sheets");
+
+    try {
+      // Export des étudiants
+      await exportStudentsToSheet(mainSheetId);
+      // Export du catalogue des ECUE
+      await exportSubjectsToSheet(mainSheetId);
+      // Export des matières activées pour l'année en cours (2025-2026)
+      await exportClassSubjectsToSheet(mainSheetId, "2025-2026");
+      // (Optionnel) Export des notes pour une session type – à ajuster selon besoin
+      // await exportNotesToSheet(mainSheetId, "2025-2026", "S1", "CC", "Principale");
+      // (Optionnel) Export de matrices de notes pour des classes précises – à paramétrer
+
+      console.log("✅ [CRON] Synchronisation terminée avec succès");
+    } catch (err) {
+      console.error("❌ [CRON] Erreur lors de la synchronisation :", err.message);
+    }
+  });
+
+  console.log("⏰ Cron synchronisation activée (tous les jours à 02:00)");
+} else {
+  if (process.env.ENABLE_SYNC !== "true")
+    console.log("ℹ️ Synchronisation automatique désactivée (ENABLE_SYNC = false)");
+  else if (!process.env.MAIN_SHEET_ID)
+    console.log("ℹ️ Synchronisation automatique désactivée (MAIN_SHEET_ID manquant)");
+}
 
 /* ───────────────────────── 404 handler ───────────────────────── */
 app.use((req, res) => {

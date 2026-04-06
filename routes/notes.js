@@ -1,7 +1,16 @@
 // routes/notes.js
+// ✅ CORRECTIONS APPLIQUÉES :
+//   - P3 : sessionName utilisé dans buildNoteDocId
+//   - P4 : transaction atomique note_sheets + notes
+//   - P5 : subjectId inclus dans buildNoteDocId (évite collision)
+//   - P6 : conversion automatique des anciennes notes (semestre relatif -> absolu)
+//   - P7 : recherche legacy avec semestre relatif si absolu ne donne rien
+//   - P8 : normalisation du semestre reçu dans normalizeMeta (s'assure que c'est absolu)
+
 const express = require("express");
 const router = express.Router();
 const { db } = require("../src/firebase");
+const semesters = require("../utils/semesters"); // ✅ import du module de normalisation
 
 /* ------------------ utils ------------------ */
 function cleanStr(x) { return (x ?? "").toString().trim(); }
@@ -16,7 +25,22 @@ function safePart(v) {
   return String(v || "").trim().replace(/[\/\\?#\[\]]/g, "_").replace(/\s+/g, "_");
 }
 
-function buildNoteDocId({ academicYear, classId, semester, exam, session, ecueCode, studentId }) {
+// ✅ NOUVEAU FORMAT (avec subjectId)
+function buildNoteDocId({ academicYear, classId, semester, exam, session, ecueCode, subjectId, studentId }) {
+  return [
+    safePart(academicYear),
+    safePart(classId),
+    safePart(semester),
+    safePart(exam),
+    safePart(session),
+    safePart(ecueCode),
+    safePart(subjectId || ""),
+    safePart(studentId),
+  ].join("__");
+}
+
+// ✅ ANCIEN FORMAT (sans subjectId)
+function buildNoteDocIdLegacy({ academicYear, classId, semester, exam, session, ecueCode, studentId }) {
   return [
     safePart(academicYear),
     safePart(classId),
@@ -26,6 +50,54 @@ function buildNoteDocId({ academicYear, classId, semester, exam, session, ecueCo
     safePart(ecueCode),
     safePart(studentId),
   ].join("__");
+}
+
+/**
+ * Cherche la note d'un étudiant en essayant d'abord le nouveau format,
+ * puis l'ancien.
+ */
+async function findNoteDoc({ academicYear, classId, semester, exam, session, ecueCode, subjectId, studentId }) {
+  const newId = buildNoteDocId({ academicYear, classId, semester, exam, session, ecueCode, subjectId, studentId });
+  const newSnap = await db.collection("notes").doc(newId).get();
+  if (newSnap.exists) return { snap: newSnap, isLegacy: false, docId: newId };
+
+  const legacyId = buildNoteDocIdLegacy({ academicYear, classId, semester, exam, session, ecueCode, studentId });
+  const legacySnap = await db.collection("notes").doc(legacyId).get();
+  if (legacySnap.exists) return { snap: legacySnap, isLegacy: true, docId: legacyId };
+
+  return { snap: null, isLegacy: false, docId: newId };
+}
+
+/**
+ * Récupère les entrées existantes de la collection notes pour une fiche donnée.
+ * Cherche via une query sur classId + academicYear + semester + exam + subjectCode.
+ * Couvre les deux formats sans avoir besoin de connaître chaque studentId à l'avance.
+ * Retourne une Map<studentId, noteDoc>
+ */
+async function loadExistingNotesForSheet({ academicYear, classId, semester, examType, subjectCode, sessionLabel }) {
+  const map = new Map();
+
+  const snap = await db.collection("notes")
+    .where("academicYear", "==", academicYear)
+    .where("classId", "==", classId)
+    .where("semester", "==", semester)
+    .where("exam", "==", examType)
+    .where("subjectCode", "==", subjectCode)
+    .where("session", "==", sessionLabel)
+    .limit(2000)
+    .get();
+
+  snap.forEach((d) => {
+    const data = d.data() || {};
+    const sid = cleanStr(data.studentId);
+    if (!sid) return;
+    const existing = map.get(sid);
+    if (!existing || (data.updatedAt && (!existing.updatedAt || data.updatedAt > existing.updatedAt))) {
+      map.set(sid, { ...data, _docId: d.id });
+    }
+  });
+
+  return map;
 }
 
 function toSessionLabelFromMode(mode) { return mode === "retake" ? "Rattrapage" : "Principale"; }
@@ -90,7 +162,8 @@ async function upsertSingleNote({
   const ay = normalizeAcademicYear(academicYear);
 
   const docId = buildNoteDocId({
-    academicYear: ay, classId, semester, exam, session, ecueCode, studentId,
+    academicYear: ay, classId, semester, exam, session,
+    ecueCode, subjectId: ecueId || "", studentId,
   });
 
   const noteDoc = {
@@ -192,10 +265,44 @@ function bestOf(main, retake) {
   return Math.max(a, b);
 }
 
+function extractStudyYearFromClassId(classId) {
+  const raw = cleanStr(classId);
+  if (!raw) return null;
+
+  // Format __ : filiere__specialiteCode__optionCode__cycle__studyYear
+  if (raw.includes("__")) {
+    const parts = raw.split("__");
+    if (parts.length >= 5) {
+      const studyYear = parts[parts.length - 1];
+      const num = Number(studyYear);
+      return isNaN(num) ? null : num;
+    }
+  }
+
+  // Format | : academicYear|filiere|specialiteCode|optionCode|cycle|studyYear
+  if (raw.includes("|")) {
+    const parts = raw.split("|");
+    if (parts.length >= 6) {
+      const studyYear = parts[parts.length - 1];
+      const num = Number(studyYear);
+      return isNaN(num) ? null : num;
+    }
+  }
+
+  return null;
+}
+
 function normalizeMeta(q) {
   const academicYear = normalizeAcademicYear(q.academicYear);
   const classId = cleanStr(q.classId);
-  const semester = cleanStr(q.semester);
+  let semester = cleanStr(q.semester);
+
+  // ✅ Convertir le semestre reçu (S1/S2) en absolu selon le studyYear de la classe
+  const studyYear = extractStudyYearFromClassId(classId);
+  if (studyYear && semester) {
+    semester = semesters.resolveAndNormalizeSemester(semester, studyYear);
+  }
+
   const examType = cleanStr(q.examType);
 
   const subjectId = cleanStr(q.subjectId || q.ecueId);
@@ -210,6 +317,8 @@ function normalizeMeta(q) {
   const evaluationId = cleanStr(q.evaluationId);
   const examId = cleanStr(q.examId);
 
+  const sessionName = cleanStr(q.sessionName) || "";
+
   return {
     academicYear, classId, semester, examType,
     subjectId, subjectLabel, subjectCode,
@@ -217,18 +326,28 @@ function normalizeMeta(q) {
     scaleMax: Number.isNaN(scaleMax) ? 20 : scaleMax,
     evaluationId: evaluationId || null,
     examId: examId || null,
+    sessionName: sessionName || null,
   };
 }
 
 function validateMeta(meta) {
   if (!meta.academicYear) return "academicYear requis.";
   if (!meta.classId) return "classId requis.";
-  if (!meta.semester || !["S1", "S2"].includes(meta.semester)) return "semester invalide (S1 ou S2).";
+  if (!meta.semester || !["S1","S2","S3","S4","S5","S6","S7","S8","S9","S10"].includes(meta.semester)) return "semester invalide (S1 à S10).";
   if (!meta.examType || !["CC", "SN", "EXAMEN"].includes(meta.examType)) return "examType invalide (CC, SN ou EXAMEN).";
   if (!meta.subjectId) return "subjectId (ecueId) requis.";
   if (!meta.subjectCode) return "subjectCode (ecueCode) requis.";
   if (!meta.scaleMax || Number(meta.scaleMax) <= 0) return "scaleMax invalide.";
   return null;
+}
+
+function absoluteToRelative(absoluteSemester, studyYear) {
+  const y = Number(studyYear);
+  if (isNaN(y) || y < 1) return absoluteSemester;
+  const base = (y - 1) * 2;
+  if (absoluteSemester === `S${base + 1}`) return "S1";
+  if (absoluteSemester === `S${base + 2}`) return "S2";
+  return absoluteSemester;
 }
 
 /* GET /notes/sheet */
@@ -257,17 +376,79 @@ router.get("/sheet", async (req, res) => {
     const ref = db.collection(SHEETS_COL).doc(sheetId);
     const snap = await ref.get();
 
+    const studyYear = extractStudyYearFromClassId(meta.classId);
+    const absoluteSemester = meta.semester;
+    const relativeSemester = studyYear ? absoluteToRelative(absoluteSemester, studyYear) : absoluteSemester;
+
     if (!snap.exists) {
       const now = new Date();
+
+      let legacyEntries = {};
+      let hasLegacy = false;
+
+      if (!isAnonymous) {
+        const sessionLabelsToTry = ["Principale", meta.sessionName].filter(Boolean);
+        const uniqueLabels = [...new Set(sessionLabelsToTry)];
+
+        for (const sessionLabel of uniqueLabels) {
+          let notesMap = await loadExistingNotesForSheet({
+            academicYear: meta.academicYear,
+            classId: meta.classId,
+            semester: absoluteSemester,
+            examType: meta.examType,
+            subjectCode: meta.subjectCode,
+            sessionLabel,
+          });
+
+          if (notesMap.size === 0 && relativeSemester !== absoluteSemester) {
+            notesMap = await loadExistingNotesForSheet({
+              academicYear: meta.academicYear,
+              classId: meta.classId,
+              semester: relativeSemester,
+              examType: meta.examType,
+              subjectCode: meta.subjectCode,
+              sessionLabel,
+            });
+          }
+
+          if (notesMap.size > 0) {
+            notesMap.forEach((noteData, studentId) => {
+              const val = noteData.value;
+              const isMain = sessionLabel !== "Rattrapage";
+              legacyEntries[studentId] = {
+                studentId,
+                matricule: noteData.matricule || null,
+                fullName: noteData.fullName || null,
+                anonCode: null,
+                main: isMain ? (val ?? null) : null,
+                retake: !isMain ? (val ?? null) : null,
+                final: val ?? null,
+                mention: computeMention(val),
+                status: computeStatus(val),
+                updatedAt: noteData.updatedAt || null,
+                _fromLegacy: true,
+              };
+            });
+            hasLegacy = true;
+            break;
+          }
+        }
+      }
+
       const doc = {
         ...meta, id: sheetId,
         evaluationId: meta.evaluationId || null,
         examId: meta.examId || null,
         isAnonymous, locked: false, lockedAt: null,
-        createdAt: now, updatedAt: now, entries: {},
+        createdAt: now, updatedAt: now,
+        entries: legacyEntries,
       };
-      await ref.set(doc);
-      return res.json({ sheet: doc });
+
+      if (!hasLegacy) {
+        await ref.set(doc);
+      }
+
+      return res.json({ sheet: doc, _hasLegacyData: hasLegacy });
     }
 
     const data = snap.data() || {};
@@ -286,9 +467,61 @@ router.get("/sheet", async (req, res) => {
       await ref.update(patch);
     }
 
+    const entries = data.entries || {};
+    const entriesCount = Object.keys(entries).length;
+
+    if (!data.isAnonymous && entriesCount === 0) {
+      const sessionLabelsToTry = ["Principale", "Rattrapage", meta.sessionName].filter(Boolean);
+      const uniqueLabels = [...new Set(sessionLabelsToTry)];
+
+      for (const sessionLabel of uniqueLabels) {
+        let notesMap = await loadExistingNotesForSheet({
+          academicYear: meta.academicYear,
+          classId: meta.classId,
+          semester: absoluteSemester,
+          examType: meta.examType,
+          subjectCode: meta.subjectCode,
+          sessionLabel,
+        });
+
+        if (notesMap.size === 0 && relativeSemester !== absoluteSemester) {
+          notesMap = await loadExistingNotesForSheet({
+            academicYear: meta.academicYear,
+            classId: meta.classId,
+            semester: relativeSemester,
+            examType: meta.examType,
+            subjectCode: meta.subjectCode,
+            sessionLabel,
+          });
+        }
+
+        if (notesMap.size > 0) {
+          notesMap.forEach((noteData, studentId) => {
+            const val = noteData.value;
+            const isMain = sessionLabel !== "Rattrapage";
+            entries[studentId] = {
+              studentId,
+              matricule: noteData.matricule || null,
+              fullName: noteData.fullName || null,
+              anonCode: null,
+              main: isMain ? (val ?? null) : null,
+              retake: !isMain ? (val ?? null) : null,
+              final: val ?? null,
+              mention: computeMention(val),
+              status: computeStatus(val),
+              updatedAt: noteData.updatedAt || null,
+              _fromLegacy: true,
+            };
+          });
+          data.entries = entries;
+          data._hasLegacyData = true;
+          break;
+        }
+      }
+    }
+
     if (data.isAnonymous) {
       const safeEntries = {};
-      const entries = data.entries || {};
       Object.keys(entries).forEach((k) => {
         const e = entries[k] || {};
         safeEntries[k] = {
@@ -339,8 +572,8 @@ router.post("/sheet/save", async (req, res) => {
     const ref = db.collection(SHEETS_COL).doc(sheetId);
     const snap = await ref.get();
 
-    let sheet = null;
     const now = new Date();
+    let sheet = null;
 
     if (!snap.exists) {
       sheet = {
@@ -349,7 +582,6 @@ router.post("/sheet/save", async (req, res) => {
         isAnonymous, locked: false, lockedAt: null,
         createdAt: now, updatedAt: now, entries: {},
       };
-      await ref.set(sheet);
     } else {
       sheet = snap.data() || {};
       sheet.id = sheetId;
@@ -361,6 +593,10 @@ router.post("/sheet/save", async (req, res) => {
 
     const scaleMax = Number(meta.scaleMax) || 20;
     const entries = sheet.entries || {};
+
+    const sessionLabel = meta.sessionName || toSessionLabelFromMode(mode);
+
+    const noteDocs = [];
 
     for (const n of notesArr) {
       let studentId = cleanStr(n.studentId);
@@ -415,66 +651,76 @@ router.post("/sheet/save", async (req, res) => {
       prev.updatedAt = now;
 
       entries[key] = prev;
-    }
 
-    await ref.set(
-      {
-        ...sheet,
-        evaluationId: meta.evaluationId || sheet.evaluationId || null,
-        examId: meta.examId || sheet.examId || null,
-        isAnonymous,
-        subjectLabel: meta.subjectLabel || sheet.subjectLabel || "",
-        subjectCode: meta.subjectCode || sheet.subjectCode || "",
-        moduleCode: meta.moduleCode || sheet.moduleCode || null,
-        moduleLabel: meta.moduleLabel || sheet.moduleLabel || null,
-        scaleMax, entries, updatedAt: now,
-      },
-      { merge: true }
-    );
-
-    /* SYNC VERS "notes" */
-    const ecueCode = cleanStr(meta.subjectCode);
-    const sessionLabel = toSessionLabelFromMode(mode);
-    const batch = db.batch();
-
-    for (const n of notesArr) {
-      let studentId = cleanStr(n.studentId);
-      const anonCode = pickAnonCode(n);
-
-      if (isAnonymousByExam) {
-        if (!anonCode) continue;
-        const sid = anonToStudent.get(anonCode);
-        if (!sid) continue;
-        studentId = sid;
-      }
-
-      if (!studentId) continue;
-
-      let rawVal = n.value;
-      if (rawVal === undefined) rawVal = n.note;
-      const num = normalizeNumber(rawVal, scaleMax);
-
-      const docId = buildNoteDocId({
-        academicYear: meta.academicYear, classId: meta.classId,
-        semester: meta.semester, exam: meta.examType,
-        session: sessionLabel, ecueCode, studentId,
+      const newDocId = buildNoteDocId({
+        academicYear: meta.academicYear,
+        classId: meta.classId,
+        semester: meta.semester,
+        exam: meta.examType,
+        session: sessionLabel,
+        ecueCode: cleanStr(meta.subjectCode),
+        subjectId: meta.subjectId || "",
+        studentId,
       });
 
-      const refNote = db.collection("notes").doc(docId);
+      const legacyDocId = buildNoteDocIdLegacy({
+        academicYear: meta.academicYear,
+        classId: meta.classId,
+        semester: meta.semester,
+        exam: meta.examType,
+        session: sessionLabel,
+        ecueCode: cleanStr(meta.subjectCode),
+        studentId,
+      });
+
       const noteDoc = {
-        studentId, classId: meta.classId, academicYear: meta.academicYear,
-        semester: meta.semester, exam: meta.examType, session: sessionLabel,
-        subjectCode: ecueCode, subjectLabel: meta.subjectLabel || null, subjectId: meta.subjectId || null,
-        moduleCode: meta.moduleCode || null, moduleLabel: meta.moduleLabel || null,
+        studentId,
+        classId: meta.classId,
+        academicYear: meta.academicYear,
+        semester: meta.semester,
+        exam: meta.examType,
+        session: sessionLabel,
+        subjectCode: cleanStr(meta.subjectCode),
+        subjectLabel: meta.subjectLabel || null,
+        subjectId: meta.subjectId || null,
+        moduleCode: meta.moduleCode || null,
+        moduleLabel: meta.moduleLabel || null,
         examId: meta.examId || null,
         anonCode: isAnonymousByExam ? (anonCode || studentToAnon.get(studentId) || null) : null,
-        value: num, updatedAt: new Date().toISOString(),
+        value: num,
+        updatedAt: new Date().toISOString(),
       };
 
-      batch.set(refNote, noteDoc, { merge: true });
+      noteDocs.push({ docId: newDocId, legacyDocId, noteDoc });
     }
 
-    await batch.commit();
+    const sheetPayload = {
+      ...sheet,
+      evaluationId: meta.evaluationId || sheet.evaluationId || null,
+      examId: meta.examId || sheet.examId || null,
+      isAnonymous,
+      subjectLabel: meta.subjectLabel || sheet.subjectLabel || "",
+      subjectCode: meta.subjectCode || sheet.subjectCode || "",
+      moduleCode: meta.moduleCode || sheet.moduleCode || null,
+      moduleLabel: meta.moduleLabel || sheet.moduleLabel || null,
+      scaleMax,
+      entries,
+      updatedAt: now,
+    };
+
+    await db.runTransaction(async (tx) => {
+      if (!snap.exists) {
+        tx.set(ref, sheetPayload);
+      } else {
+        tx.set(ref, sheetPayload, { merge: true });
+      }
+      for (const { docId, legacyDocId, noteDoc } of noteDocs) {
+        tx.set(db.collection("notes").doc(docId), noteDoc, { merge: true });
+        if (legacyDocId && legacyDocId !== docId) {
+          tx.delete(db.collection("notes").doc(legacyDocId));
+        }
+      }
+    });
 
     const fresh = await ref.get();
     const out = fresh.data() || {};
@@ -536,12 +782,7 @@ router.post("/sheet/lock", async (req, res) => {
   }
 });
 
-/* ============================================================
- * ✅ POST /notes/sheet/unlock  — NOUVELLE ROUTE
- * Déverrouille une fiche note_sheet (usage interne/admin).
- * Même payload que /lock : academicYear, classId, semester,
- * examType, subjectId, subjectCode, (examId optionnel).
- * ============================================================ */
+/* POST /notes/sheet/unlock */
 router.post("/sheet/unlock", async (req, res) => {
   try {
     const meta = normalizeMeta(req.body || {});
@@ -558,7 +799,6 @@ router.post("/sheet/unlock", async (req, res) => {
 
     const data = snap.data() || {};
 
-    // Déjà déverrouillée → renvoyer sans erreur
     if (!data.locked) {
       return res.json({ sheet: { id: sheetId, ...data }, message: "Fiche déjà déverrouillée." });
     }
