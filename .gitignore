@@ -1,0 +1,27 @@
+# Dependencies
+node_modules/
+
+# Build / runtime artifacts
+dist/
+build/
+coverage/
+tmp/
+temp/
+*.log
+logs/
+
+# Environment / secrets
+.env
+.env.*
+!.env.example
+firebase-key.json
+*.pem
+*.key
+*.p12
+*.crt
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
